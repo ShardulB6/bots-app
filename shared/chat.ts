@@ -1,0 +1,116 @@
+import { isGroupBot, resolveBotProjectId, type Bot, type BotFolder } from "./bots.ts";
+
+export interface Project {
+  id: string;
+  name: string;
+  cwd: string;
+}
+
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  command?: string[];
+}
+
+export interface ProviderStatus {
+  state: "ready" | "signed-out" | "missing" | "error";
+  detail: string;
+  models: string[];
+}
+
+export interface Workspace {
+  bots: ChatBot[];
+  projects: Project[];
+  folders: BotFolder[];
+  providers: ProviderInfo[];
+}
+
+export interface ChatBot extends Bot {
+  cwd: string;
+}
+
+export function groupCandidates(bots: ChatBot[], folders: BotFolder[], projectId: string | null) {
+  return bots.filter((bot) => !isGroupBot(bot) && resolveBotProjectId(folders, bot) === projectId);
+}
+
+export function groupMembers(bots: ChatBot[], group: ChatBot): ChatBot[] {
+  return (group.members ?? []).flatMap(
+    (id) => bots.find((bot) => bot.id === id && !isGroupBot(bot)) ?? [],
+  );
+}
+
+// Preview the same membership changes in the confirmation dialog that the server applies.
+export function botRemoval(bots: ChatBot[], bot: ChatBot) {
+  const archived = [bot];
+  const groups: { group: ChatBot; members: string[]; lead: ChatBot }[] = [];
+  for (const group of bots) {
+    if (!group.members?.includes(bot.id)) continue;
+    const remaining = groupMembers(bots, group).filter((member) => member.id !== bot.id);
+    if (!remaining.length) archived.push(group);
+    else groups.push({ group, members: remaining.map((member) => member.id), lead: remaining[0] });
+  }
+  return { archived, groups };
+}
+
+export type Part = { type: "text"; text: string } | { type: "tool"; name: string; input: unknown };
+
+export interface Turn {
+  id: number;
+  prompt: string;
+  /** Present for messages sent through bot_message. */
+  sender?: string;
+  parts: Part[];
+  status: "running" | "done" | "stopped" | "error";
+  error?: string;
+}
+
+export type ChatEvent = { history: Turn[] } | { turn: Turn } | { delta: { id: number; parts: Part[] } };
+
+export interface Approval {
+  id: string;
+  bot: string;
+  cwd: string;
+  title: string;
+  input: unknown;
+}
+export interface Activity {
+  running: string[];
+  approvals: Approval[];
+}
+export interface ArchiveEntry {
+  botId: string;
+  avatar?: string;
+  id: number;
+  name: string;
+  prompt: string | null;
+  count: number;
+  deleted: boolean;
+}
+
+export function appendPart(parts: Part[], part: Part) {
+  const last = parts.at(-1);
+  if (last?.type === "text" && part.type === "text") last.text += part.text;
+  else parts.push({ ...part });
+}
+
+export function applyUpdate(prev: Turn[], event: ChatEvent): Turn[] {
+  if ("history" in event) return event.history;
+  const last = prev.at(-1);
+  if ("turn" in event)
+    return last?.id === event.turn.id ? [...prev.slice(0, -1), event.turn] : [...prev, event.turn];
+  if (!last || event.delta.id !== last.id) return prev;
+  const parts = last.parts.slice();
+  if (parts.length) parts[parts.length - 1] = { ...parts[parts.length - 1] };
+  for (const part of event.delta.parts) appendPart(parts, part);
+  return [...prev.slice(0, -1), { ...last, parts }];
+}
+
+export type LiveUpdate = { version: number } & (
+  | { workspaceChanged: true }
+  | { activity: Activity }
+  | { botId: string; event: ChatEvent }
+);
+export interface Snapshot extends Activity {
+  version: number;
+  history: Turn[];
+}

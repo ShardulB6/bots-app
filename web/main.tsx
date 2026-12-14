@@ -1,0 +1,676 @@
+import { memo, useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  groupMembers,
+  type ChatBot,
+  type ArchiveEntry,
+  type Turn,
+  type Workspace,
+} from "../shared/chat.ts";
+import type { Bot } from "../shared/bots.ts";
+import { useLive } from "./live.ts";
+import { Approvals } from "./Approvals.tsx";
+import { BotAvatar } from "./bots/BotAvatar.tsx";
+import { Icon } from "./Icon.tsx";
+import { BotSettings } from "./bots/BotSettings.tsx";
+import { AvatarEditor } from "./bots/AvatarPicker.tsx";
+import { ChatTabs } from "./ChatTabs.tsx";
+import { openTab, closeTab, restoreTabs, type Tabs } from "./tabs.ts";
+import { Market } from "./market/Market.tsx";
+import { Sidebar } from "./Sidebar.tsx";
+import { BotForm, NotesEditor, Organize, type Editor } from "./Editor.tsx";
+import { Providers, ChangeProvider } from "./Providers.tsx";
+import { api } from "./api.ts";
+import "./style.css";
+
+function Brand() {
+  return (
+    <div className="flex items-center gap-2 text-[22px] font-bold tracking-tight">
+      <svg aria-hidden width="30" height="30" viewBox="0 0 30 30">
+        <rect width="30" height="30" rx="9" fill="#ff582c" />
+        <path d="M15 6v5" stroke="white" strokeWidth="2" />
+        <rect x="6" y="10" width="18" height="13" rx="5" fill="white" />
+        <path d="M12 15v3m6-3v3" stroke="#27251f" strokeWidth="2.4" strokeLinecap="round" />
+      </svg>
+      Bots
+    </div>
+  );
+}
+
+const ToolDetails = memo(function ToolDetails({ name, input }: { name: string; input: unknown }) {
+  return (
+    <details className="rounded-xl border border-stone-200 px-3 py-1.5 text-sm">
+      <summary className="cursor-pointer font-mono">{name}</summary>
+      <pre className="mt-2 overflow-auto text-xs whitespace-pre-wrap">
+        {JSON.stringify(input, null, 2)}
+      </pre>
+    </details>
+  );
+});
+
+function Messages({ bot, turns, archived = false }: { bot: Bot; turns: Turn[]; archived?: boolean }) {
+  const list = useRef<HTMLDivElement>(null);
+  const follow = useRef(!archived);
+  useEffect(() => {
+    if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [turns]);
+  return (
+    <div
+      className="min-h-0 flex-1 overflow-y-auto"
+      ref={list}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
+      }}
+    >
+      <div className="mx-auto max-w-3xl space-y-10 px-6 py-8 text-[15px] leading-7 wrap-anywhere">
+        {turns.map((turn) => (
+          <article key={turn.id}>
+            {turn.sender && <p className="mb-1 text-right text-xs text-stone-500">From {turn.sender}</p>}
+            <div className="ml-auto w-fit max-w-[86%] rounded-2xl bg-stone-100 px-4 py-2.5 whitespace-pre-wrap">
+              {turn.prompt}
+            </div>
+            <div className="mt-6 flex items-center gap-2 font-semibold">
+              <BotAvatar bot={bot} className="size-6" working={turn.status === "running"} />
+              {bot.name}
+            </div>
+            <div className="mt-2 space-y-3">
+              {turn.parts.map((part, i) =>
+                part.type === "text" ? (
+                  <p className="whitespace-pre-wrap" key={i}>
+                    {part.text}
+                  </p>
+                ) : (
+                  <ToolDetails key={i} name={part.name} input={part.input} />
+                ),
+              )}
+              {turn.status === "running" && (
+                <p className="animate-pulse text-sm text-stone-500">Working…</p>
+              )}
+              {turn.status === "stopped" && <p className="text-sm text-stone-500">Stopped</p>}
+              {turn.error && <p role="alert">{turn.error}</p>}
+            </div>
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Archive({ done }: { done: () => void }) {
+  const [chats, setChats] = useState<ArchiveEntry[]>();
+  const [selected, select] = useState<ArchiveEntry>();
+  const [turns, setTurns] = useState<Turn[]>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    setError("");
+    const load = selected
+      ? api<Turn[]>("archives/" + selected.id).then((rows) => {
+          if (active) setTurns(rows);
+        })
+      : api<ArchiveEntry[]>("archives").then((rows) => {
+          if (active) setChats(rows);
+        });
+    load.catch((e) => {
+      if (active) setError(e.message);
+    });
+    return () => {
+      active = false;
+    };
+  }, [selected]);
+  return (
+    <main className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-center gap-3 border-b border-stone-200 px-5 py-3">
+        {selected && (
+          <button
+            className="button"
+            onClick={() => {
+              select(undefined);
+              setTurns(undefined);
+            }}
+          >
+            Back
+          </button>
+        )}
+        <h2 className="flex-1 truncate font-semibold">
+          {selected ? selected.name + " · Read only" : "Archived chats"}
+        </h2>
+        <button className="button" onClick={done}>
+          Done
+        </button>
+      </div>
+      {error ? (
+        <p className="m-auto" role="alert">
+          {error}
+        </p>
+      ) : selected ? (
+        turns?.length ? (
+          <Messages
+            archived
+            bot={{ id: selected.botId, name: selected.name, role: "", avatar: selected.avatar }}
+            turns={turns}
+          />
+        ) : (
+          <p className="m-auto text-stone-500">{turns ? "No messages in this chat." : "Loading…"}</p>
+        )
+      ) : (
+        <div className="min-h-0 flex-1 overflow-auto p-5">
+          <div className="mx-auto max-w-3xl divide-y divide-stone-200">
+            {chats?.length ? (
+              chats.map((chat) => (
+                <button
+                  key={chat.id}
+                  className="block w-full rounded-lg p-3 text-left hover:bg-stone-100"
+                  onClick={() => select(chat)}
+                >
+                  <span className="float-right text-xs text-stone-500">
+                    {chat.count} {chat.count === 1 ? "turn" : "turns"}
+                  </span>
+                  <strong>{chat.name}</strong>
+                  {chat.deleted && <span className="ml-2 text-xs text-stone-500">Deleted</span>}
+                  <span className="block truncate text-sm text-stone-600">
+                    {chat.prompt ?? "Empty chat"}
+                  </span>
+                </button>
+              ))
+            ) : (
+              <p className="mt-10 text-center text-stone-500">
+                {chats ? "No archived chats yet." : "Loading…"}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+    </main>
+  );
+}
+
+function ProvidersButton({ open }: { open: () => void }) {
+  return (
+    <button className="button" aria-label="Providers" title="Providers" onClick={open}>
+      <Icon name="terminal" />
+      <span className="hidden sm:inline">Providers</span>
+    </button>
+  );
+}
+
+function Chat({
+  bot,
+  members,
+  providers,
+  turns,
+  online,
+  drafts,
+  edit,
+}: {
+  bot: ChatBot;
+  members: ChatBot[];
+  providers: Workspace["providers"];
+  turns: Turn[];
+  online?: boolean;
+  drafts: Map<string, string>;
+  edit: (editor: Editor) => void;
+}) {
+  const [error, setError] = useState("");
+  const [draft, setDraft] = useState(() => drafts.get(bot.id) ?? "");
+  function writeDraft(value: string) {
+    if (value) drafts.set(bot.id, value);
+    else drafts.delete(bot.id);
+    setDraft(value);
+  }
+  const [busy, setBusy] = useState(false);
+  const working = turns.at(-1)?.status === "running";
+  const speaker = members[0] ?? bot;
+  const participants = members
+    .map((member, index) => (index === 0 ? `${member.name} (lead)` : member.name))
+    .join(", ");
+  const path = "bots/" + bot.id;
+  async function action(route: "messages" | "stop" | "new") {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(path + "/" + route, route === "messages" ? { prompt: draft } : {});
+      if (route === "messages" && drafts.get(bot.id) === draft) writeDraft("");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="flex min-w-0 flex-1 flex-col">
+      <header className="flex items-center gap-2 border-b border-stone-200 px-3 py-4 sm:gap-3 sm:px-5">
+        {bot.members ? (
+          <BotAvatar bot={bot} members={members} working={working} />
+        ) : (
+          <button
+            aria-label="Change avatar"
+            title="Change avatar"
+            className="relative rounded-lg p-1 hover:bg-stone-100"
+            onClick={() => edit({ kind: "avatar", bot })}
+          >
+            <BotAvatar bot={bot} working={working} />
+            <span className="absolute -right-1 -bottom-0.5 rounded-full bg-white p-0.5 text-stone-500 [&_svg]:size-3!">
+              <Icon name="pencil" />
+            </span>
+          </button>
+        )}
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate font-semibold">{bot.name}</h1>
+          {participants && (
+            <p className="truncate text-sm text-stone-600" title={participants}>
+              {participants}
+            </p>
+          )}
+          <p className="truncate text-xs text-stone-500" title={bot.cwd}>
+            {bot.cwd}
+          </p>
+        </div>
+        <button
+          className="button"
+          aria-label={bot.members ? "Group settings" : "Bot settings"}
+          title={bot.members ? "Group settings" : "Bot settings"}
+          onClick={() => edit({ kind: "settings", bot })}
+        >
+          <Icon name="settings" />
+          <span className="hidden lg:inline">Settings</span>
+        </button>
+        <button
+          className="button"
+          aria-label="Notes"
+          title={members.length ? `Shared with ${speaker.name}, the group lead` : "Bot notes"}
+          onClick={() => edit({ kind: "notes", bot: speaker })}
+        >
+          <Icon name="notes" />
+          <span className="hidden sm:inline">{members.length ? "Lead notes" : "Notes"}</span>
+        </button>
+        <button
+          className="button"
+          aria-label="Move bot"
+          title="Move bot"
+          disabled={working}
+          onClick={() => edit({ kind: "move", bot })}
+        >
+          <Icon name="folder" />
+          <span className="hidden sm:inline">Move</span>
+        </button>
+        <button
+          className="button"
+          aria-label="New chat"
+          disabled={busy || working || !turns.length || !online}
+          onClick={() => action("new")}
+          title="Archive this conversation and start a new one"
+        >
+          <Icon name="chat" />
+          <span className="hidden sm:inline">New chat</span>
+        </button>
+      </header>
+      {turns.length ? (
+        <Messages bot={speaker} turns={turns} />
+      ) : (
+        <div className="m-auto min-h-0 max-w-lg overflow-auto p-6 text-center wrap-anywhere">
+          {online && (
+            <>
+              <BotAvatar bot={bot} members={members} className="mx-auto size-16" />
+              <h2 className="mt-4 text-2xl font-semibold tracking-tight">Chat with {bot.name}</h2>
+              <p className="mt-2 line-clamp-3 text-stone-500">
+                {bot.role || "Send a message to get started."}
+              </p>
+            </>
+          )}
+        </div>
+      )}
+      <div className="mx-auto w-full max-w-3xl px-5 pt-3 pb-7">
+        {online === false && <p role="alert">Connection lost. Reconnecting…</p>}
+        {error && <p role="alert">{error}</p>}
+        <form
+          className="rounded-3xl border border-stone-300 p-3 shadow-sm focus-within:border-stone-500"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (draft.trim() && online && !working) void action("messages");
+          }}
+        >
+          <textarea
+            className="max-h-52 w-full resize-none px-2 pt-1 outline-none [field-sizing:content]"
+            aria-label="Message"
+            rows={2}
+            placeholder={`Message ${bot.name}…`}
+            autoFocus
+            value={draft}
+            onChange={(e) => writeDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                e.currentTarget.form?.requestSubmit();
+              }
+            }}
+          />
+          <div className="mt-2 flex items-center justify-between gap-2 pl-2">
+            <button
+              type="button"
+              disabled={working}
+              title={`Change provider and model for ${speaker.name}`}
+              onClick={() => edit({ kind: "provider", bot: speaker })}
+              className="flex min-w-0 items-center gap-2 rounded-md py-1 pr-2 text-[13px] text-stone-500 hover:bg-stone-100"
+            >
+              <Icon name="terminal" />
+              <span className="truncate">
+                {providers.find((p) => p.id === speaker.provider)?.name ?? "Unknown provider"}
+                {speaker.model && " · " + speaker.model}
+              </span>
+              <Icon name="chevron" />
+            </button>
+            {working ? (
+              <button
+                type="button"
+                className="round"
+                aria-label="Stop"
+                disabled={busy}
+                onClick={() => action("stop")}
+              >
+                <span className="size-3 rounded-xs bg-white" />
+              </button>
+            ) : (
+              <button className="round" aria-label="Send" disabled={busy || !draft.trim() || !online}>
+                <Icon name="send" />
+              </button>
+            )}
+          </div>
+        </form>
+      </div>
+    </main>
+  );
+}
+
+function App() {
+  const [data, setData] = useState<Workspace>();
+  const [error, setError] = useState("");
+  const [tabs, setTabs] = useState<Tabs>({ ids: [], active: null });
+  const [market, setMarket] = useState(false);
+  const [archive, setArchive] = useState(false);
+  const { running, history, online, approvals, workspaceRevision } = useLive(tabs.active ?? undefined);
+  const [drafts] = useState(() => new Map<string, string>());
+  const [menu, setMenu] = useState(false);
+  const [editor, setEditor] = useState<Editor>();
+  const [location, setLocation] = useState("");
+  const nameInput = useRef<HTMLInputElement>(null);
+  const [query, search] = useState("");
+  const [collapsed, setCollapsed] = useState<string[]>(() =>
+    JSON.parse(localStorage.getItem("collapsed") ?? "[]"),
+  );
+  const initialized = useRef(false);
+  useEffect(() => {
+    let active = true;
+    let retry: ReturnType<typeof setTimeout>;
+    async function reload() {
+      try {
+        const workspace = await api<Workspace>("bots");
+        if (!active) return;
+        if (!initialized.current) {
+          setTabs(
+            restoreTabs(sessionStorage.getItem("tabs"), workspace.bots, localStorage.getItem("bot")),
+          );
+          initialized.current = true;
+        } else {
+          const ids = new Set(workspace.bots.map((b) => b.id));
+          setTabs((prev) =>
+            prev.ids.reduce((tabs, id) => (ids.has(id) ? tabs : closeTab(tabs, id)), prev),
+          );
+          for (const id of drafts.keys()) if (!ids.has(id)) drafts.delete(id);
+          setEditor((prev) => (prev && "bot" in prev && !ids.has(prev.bot.id) ? undefined : prev));
+        }
+        setError("");
+        setData(workspace);
+      } catch (e) {
+        if (!active) return;
+        if (!initialized.current) setError((e as Error).message);
+        retry = setTimeout(reload, 3000);
+      }
+    }
+    void reload();
+    return () => {
+      active = false;
+      clearTimeout(retry);
+    };
+  }, [workspaceRevision, drafts]);
+  useEffect(() => {
+    localStorage.setItem("collapsed", JSON.stringify(collapsed));
+  }, [collapsed]);
+  useEffect(() => {
+    if (data) sessionStorage.setItem("tabs", JSON.stringify(tabs));
+  }, [data, tabs]);
+  if (error) return <p role="alert">{error}</p>;
+  if (!data) return null;
+  const current = data.bots.find((bot) => bot.id === tabs.active);
+  const first = !data.bots.length;
+
+  function select(id: string) {
+    setMarket(false);
+    setArchive(false);
+    setTabs((prev) => openTab(prev, id));
+    localStorage.setItem("bot", id);
+    setMenu(false);
+  }
+  function edit(next: Editor) {
+    setMenu(false);
+    if (next.kind === "bot") {
+      setLocation(next.location);
+      if (first) {
+        setMarket(false);
+        setArchive(false);
+        requestAnimationFrame(() => nameInput.current?.focus());
+        return;
+      }
+    }
+    setEditor(next);
+  }
+  function save(next: Workspace, place?: string) {
+    setData(next);
+    setEditor(undefined);
+    search("");
+    const target = place ?? location;
+    const folder = next.folders.find((f) => f.id === target);
+    setLocation(folder || next.projects.some((p) => p.id === target) ? target : "");
+    if (place) setCollapsed((ids) => ids.filter((id) => id !== place && id !== folder?.projectId));
+  }
+  const saveBots = (bots: ChatBot[]) => {
+    const ids = new Set(bots.map((b) => b.id));
+    const removed = data.bots.filter((b) => !ids.has(b.id));
+    if (removed.length) {
+      const next = removed.reduce((state, bot) => closeTab(state, bot.id), tabs);
+      setTabs(next);
+      for (const bot of removed) drafts.delete(bot.id);
+      if (next.active) localStorage.setItem("bot", next.active);
+      else localStorage.removeItem("bot");
+    }
+    save({ ...data, bots });
+  };
+  const cancel = () => setEditor(undefined);
+  const botForm = (
+    <BotForm
+      nameInput={nameInput}
+      data={data}
+      first={first}
+      group={editor?.kind === "bot" && !!editor.group}
+      location={location}
+      change={setLocation}
+      cancel={cancel}
+      save={(bot) => {
+        save({ ...data, bots: [...data.bots, bot] }, bot.folderId ?? bot.projectId ?? "");
+        select(bot.id);
+      }}
+    />
+  );
+  return (
+    <div className="flex h-dvh">
+      {menu && (
+        <button
+          className="fixed inset-0 z-10 bg-black/20 md:hidden"
+          aria-label="Close menu"
+          onClick={() => setMenu(false)}
+        />
+      )}
+      <aside
+        className={`${menu ? "fixed inset-y-0 left-0 z-20 flex" : "hidden"} w-72 shrink-0 flex-col border-r border-stone-200 bg-stone-50 p-4 md:static md:flex`}
+      >
+        <div className="flex items-center justify-between px-1 py-1">
+          <Brand />
+          {!first && (
+            <button
+              className="icon-button ml-auto mr-2"
+              aria-label="New group chat"
+              title="New group chat"
+              onClick={() =>
+                edit({
+                  kind: "bot",
+                  group: true,
+                  location: current?.folderId ?? current?.projectId ?? "",
+                })
+              }
+            >
+              <Icon name="group" />
+            </button>
+          )}
+          <button className="button px-2.5! py-2!" onClick={() => edit({ kind: "bot", location: "" })}>
+            <Icon name="add" />
+            New bot
+          </button>
+        </div>
+        <Sidebar
+          data={data}
+          selected={market || archive ? undefined : current?.id}
+          running={running}
+          select={select}
+          edit={edit}
+          query={query}
+          search={search}
+          collapsed={collapsed}
+          toggle={(id) =>
+            setCollapsed((ids) => (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]))
+          }
+        />
+      </aside>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-13 shrink-0 items-center gap-2 border-b border-stone-200 bg-stone-50 pr-3">
+          <button className="ml-3 md:hidden" aria-label="Show bots" onClick={() => setMenu(true)}>
+            <Icon name="menu" />
+          </button>
+          <ChatTabs
+            tabs={tabs}
+            bots={data.bots}
+            running={running}
+            market={market || archive}
+            select={select}
+            close={(id) => setTabs((prev) => closeTab(prev, id))}
+          />
+          <button
+            className="button py-2! aria-pressed:bg-stone-200"
+            aria-pressed={archive}
+            title="Archived chats"
+            aria-label="Archived chats"
+            onClick={() => {
+              setArchive(!archive);
+              setMarket(false);
+            }}
+          >
+            <Icon name="archive" />
+            <span className="hidden lg:inline">Archive</span>
+          </button>
+          <button
+            className="button py-2! aria-pressed:bg-stone-200"
+            aria-label="Market"
+            aria-pressed={market}
+            title="Market"
+            onClick={() => {
+              setArchive(false);
+              setMarket(!market);
+            }}
+          >
+            <Icon name="market" />
+            <span className="hidden sm:inline">Market</span>
+          </button>
+          <ProvidersButton open={() => edit({ kind: "providers" })} />
+        </header>
+        {approvals[0] && <Approvals key={approvals[0].id} request={approvals[0]} />}
+        {archive && <Archive done={() => setArchive(false)} />}
+        {market && <Market bots={data.bots} done={() => setMarket(false)} />}
+        <div className={market || archive ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
+          {current ? (
+            <Chat
+              key={current.id}
+              turns={history}
+              online={online}
+              providers={data.providers}
+              bot={current}
+              members={groupMembers(data.bots, current)}
+              drafts={drafts}
+              edit={edit}
+            />
+          ) : first ? (
+            <main className="flex flex-1 flex-col overflow-auto">
+              <div className="m-auto w-full max-w-[498px] px-6 py-8">{botForm}</div>
+            </main>
+          ) : (
+            <main className="m-auto p-8 text-center">
+              <h2 className="text-xl font-semibold">No open chats</h2>
+              <p className="mt-2 text-sm text-stone-500">
+                Select a bot in the sidebar to reopen its chat.
+              </p>
+              <button
+                className="button mx-auto mt-5"
+                onClick={() => edit({ kind: "bot", location: "" })}
+              >
+                <Icon name="add" />
+                New bot
+              </button>
+            </main>
+          )}
+        </div>
+      </div>
+      {editor && (
+        <dialog
+          aria-labelledby="editor-title"
+          ref={(node) => {
+            if (node && !node.open) node.showModal();
+          }}
+          onCancel={cancel}
+          className={`m-auto w-[92vw] ${editor.kind === "notes" || editor.kind === "providers" ? "max-w-xl" : "max-w-[460px]"} rounded-3xl p-7 text-stone-900 shadow-2xl backdrop:bg-stone-950/25`}
+        >
+          {editor.kind === "bot" ? (
+            botForm
+          ) : editor.kind === "settings" ? (
+            <BotSettings
+              folders={data.folders}
+              edit={edit}
+              bot={editor.bot}
+              bots={data.bots}
+              cancel={cancel}
+              save={saveBots}
+            />
+          ) : editor.kind === "avatar" ? (
+            <AvatarEditor
+              bot={editor.bot}
+              cancel={cancel}
+              save={(updated) =>
+                save({ ...data, bots: data.bots.map((b) => (b.id === updated.id ? updated : b)) })
+              }
+            />
+          ) : editor.kind === "providers" ? (
+            <Providers data={data} save={setData} cancel={cancel} />
+          ) : editor.kind === "provider" ? (
+            <ChangeProvider bot={editor.bot} data={data} save={save} cancel={cancel} />
+          ) : editor.kind === "notes" ? (
+            <NotesEditor bot={editor.bot} close={cancel} />
+          ) : (
+            <Organize data={data} editor={editor} save={save} cancel={cancel} />
+          )}
+        </dialog>
+      )}
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<App />);

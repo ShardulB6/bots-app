@@ -1,0 +1,324 @@
+import type { MarketServer } from "../shared/market.ts";
+import Database from "better-sqlite3";
+import type { BotFolder } from "../shared/bots.ts";
+import { appendPart, type Part, type ArchiveEntry } from "../shared/chat.ts";
+import type { botRemoval, ChatBot, Project, Turn } from "../shared/chat.ts";
+
+export function openDb(filename: string) {
+  const db = new Database(filename);
+  db.pragma("journal_mode = WAL");
+  db.pragma("foreign_keys = ON");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS mcpServers (
+      name TEXT PRIMARY KEY, config TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS agents (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, command TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL UNIQUE
+    );
+    CREATE TABLE IF NOT EXISTS folders (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL,
+      projectId TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS bots (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL,
+      model TEXT, provider TEXT NOT NULL, cwd TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS chats (
+      id INTEGER PRIMARY KEY, botId TEXT NOT NULL REFERENCES bots(id), sessionId TEXT
+    );
+    CREATE TABLE IF NOT EXISTS turns (
+      id INTEGER PRIMARY KEY, chatId INTEGER NOT NULL REFERENCES chats(id),
+      prompt TEXT NOT NULL, parts TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'running', error TEXT
+    );
+    CREATE TABLE IF NOT EXISTS turnChunks (
+      id INTEGER PRIMARY KEY, turnId INTEGER NOT NULL REFERENCES turns(id), parts TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS chatsByBot ON chats(botId);
+    CREATE INDEX IF NOT EXISTS turnsByChat ON turns(chatId);
+    CREATE INDEX IF NOT EXISTS turnChunksByTurn ON turnChunks(turnId);
+    UPDATE turns SET status = 'stopped' WHERE status = 'running';
+  `);
+
+  // Existing bots stay unfiled. Keep their cwd when removing a project, too.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('bots') WHERE name = 'projectId'").get()) {
+    db.transaction(() =>
+      db.exec(`
+      ALTER TABLE bots ADD COLUMN projectId TEXT REFERENCES projects(id) ON DELETE SET NULL;
+      ALTER TABLE bots ADD COLUMN folderId TEXT REFERENCES folders(id) ON DELETE SET NULL
+        CHECK (projectId IS NULL OR folderId IS NULL);
+    `),
+    )();
+  }
+
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('bots') WHERE name = 'archived'").get()) {
+    db.exec("ALTER TABLE bots ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('bots') WHERE name = 'avatar'").get()) {
+    db.exec("ALTER TABLE bots ADD COLUMN avatar TEXT");
+  }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('bots') WHERE name = 'members'").get()) {
+    db.exec("ALTER TABLE bots ADD COLUMN members TEXT");
+  }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name = 'sender'").get()) {
+    db.exec("ALTER TABLE turns ADD COLUMN sender TEXT");
+  }
+
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'contextAfter'").get()) {
+    db.exec("ALTER TABLE chats ADD COLUMN contextAfter INTEGER NOT NULL DEFAULT 0");
+  }
+
+  // The transcript stays visible, but another agent must not inherit it on replay.
+  function resetSession(botId: string) {
+    db.prepare(
+      `UPDATE chats SET sessionId = NULL, contextAfter = coalesce((SELECT max(id) FROM turns), 0)
+      WHERE id = (SELECT max(id) FROM chats WHERE botId = ?)`,
+    ).run(botId);
+  }
+
+  // The newest chat is current. Older ones retain their sessions and transcripts.
+  function newChat(botId: string) {
+    const { lastInsertRowid } = db.prepare("INSERT INTO chats (botId) VALUES (?)").run(botId);
+    return { id: Number(lastInsertRowid), sessionId: null };
+  }
+
+  const servers = () =>
+    db
+      .prepare<[], { config: string }>("SELECT config FROM mcpServers ORDER BY name")
+      .all()
+      .map((row) => JSON.parse(row.config) as MarketServer);
+  const saveServer = db.transaction((server: MarketServer, previous?: string) => {
+    if (previous && previous !== server.name)
+      db.prepare("DELETE FROM mcpServers WHERE name = ?").run(previous);
+    db.prepare("INSERT OR REPLACE INTO mcpServers (name, config) VALUES (?, ?)").run(
+      server.name,
+      JSON.stringify(server),
+    );
+  });
+
+  return {
+    close: () => db.close(),
+    servers,
+    saveServer,
+    removeServer(name: string) {
+      db.prepare("DELETE FROM mcpServers WHERE name = ?").run(name);
+    },
+    agents: () =>
+      db
+        .prepare<[], { id: string; name: string; command: string }>(
+          "SELECT * FROM agents ORDER BY rowid",
+        )
+        .all()
+        .map((row) => ({ ...row, command: JSON.parse(row.command) as string[] })),
+    saveAgent: db.transaction((id: string, name: string, command: string[], reset: boolean) => {
+      if (reset) {
+        for (const bot of db
+          .prepare<[string], { id: string }>("SELECT id FROM bots WHERE provider = ? AND archived = 0")
+          .all(id)) {
+          resetSession(bot.id);
+        }
+      }
+      db.prepare(
+        `INSERT INTO agents VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name, command = excluded.command`,
+      ).run(id, name, JSON.stringify(command));
+    }),
+    removeAgent(id: string) {
+      db.prepare("DELETE FROM agents WHERE id = ?").run(id);
+    },
+    projects: () => db.prepare<[], Project>("SELECT * FROM projects ORDER BY rowid").all(),
+    folders: () => db.prepare<[], BotFolder>("SELECT * FROM folders ORDER BY rowid").all(),
+    createProject(project: Project) {
+      db.prepare("INSERT INTO projects (id, name, cwd) VALUES (@id, @name, @cwd)").run(project);
+    },
+    createFolder(folder: BotFolder) {
+      db.prepare("INSERT INTO folders (id, name, projectId) VALUES (@id, @name, @projectId)").run(
+        folder,
+      );
+    },
+    renameProject(id: string, name: string) {
+      db.prepare("UPDATE projects SET name = ? WHERE id = ?").run(name, id);
+    },
+    renameFolder(id: string, name: string) {
+      db.prepare("UPDATE folders SET name = ? WHERE id = ?").run(name, id);
+    },
+    removeProject(id: string) {
+      db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+    },
+    removeFolder: db.transaction((folder: BotFolder) => {
+      db.prepare("UPDATE bots SET projectId = ?, folderId = NULL WHERE folderId = ?").run(
+        folder.projectId,
+        folder.id,
+      );
+      db.prepare("DELETE FROM folders WHERE id = ?").run(folder.id);
+    }),
+    bots: () =>
+      db
+        .prepare<[], Omit<ChatBot, "members"> & { members: string | null }>(
+          `SELECT id, name, role, model, provider, cwd, projectId, folderId, members, avatar
+           FROM bots WHERE archived = 0 ORDER BY rowid`,
+        )
+        .all()
+        .map((bot) => ({
+          ...bot,
+          avatar: bot.avatar ?? undefined,
+          members: bot.members ? JSON.parse(bot.members) : undefined,
+          projectId: bot.projectId ?? undefined,
+          folderId: bot.folderId ?? undefined,
+        })),
+    createBot: db.transaction((bot: ChatBot) => {
+      db.prepare(
+        `INSERT INTO bots (id, name, role, model, provider, cwd, projectId, folderId, members, avatar)
+        VALUES (@id, @name, @role, @model, @provider, @cwd, @projectId, @folderId, @members, @avatar)`,
+      ).run({
+        ...bot,
+        avatar: bot.avatar ?? null,
+        members: bot.members ? JSON.stringify(bot.members) : null,
+        model: bot.model ?? "",
+        projectId: bot.projectId ?? null,
+        folderId: bot.folderId ?? null,
+      });
+      newChat(bot.id);
+    }),
+    updateBot: db.transaction((bot: ChatBot, previousLead?: string) => {
+      db.prepare(
+        "UPDATE bots SET name = ?, role = ?, model = ?, provider = ?, members = ? WHERE id = ?",
+      ).run(
+        bot.name,
+        bot.role,
+        bot.model ?? "",
+        bot.provider,
+        bot.members ? JSON.stringify(bot.members) : null,
+        bot.id,
+      );
+      if (previousLead !== bot.members?.[0]) resetSession(bot.id);
+    }),
+    archiveBots: db.transaction(({ archived, groups }: ReturnType<typeof botRemoval>) => {
+      // Retain the bot records and every chat, including their saved CLI session IDs.
+      const removed = new Set(archived.map((bot) => bot.id));
+      for (const id of removed) db.prepare("UPDATE bots SET archived = 1 WHERE id = ?").run(id);
+      for (const { group, members, lead } of groups) {
+        db.prepare("UPDATE bots SET members = ?, provider = ?, model = ? WHERE id = ?").run(
+          JSON.stringify(members),
+          lead.provider,
+          lead.model ?? "",
+          group.id,
+        );
+        if (group.members?.[0] !== lead.id) resetSession(group.id);
+      }
+      for (const server of servers()) {
+        if (!server.botIds?.some((id) => removed.has(id))) continue;
+        const botIds = server.botIds.filter((id) => !removed.has(id));
+        // An empty selection must never turn into access for all bots.
+        saveServer({ ...server, botIds, enabled: server.enabled && botIds.length > 0 });
+      }
+    }),
+    setAvatar(id: string, avatar: string | null) {
+      db.prepare("UPDATE bots SET avatar = ? WHERE id = ?").run(avatar, id);
+    },
+    changeProvider: db.transaction((ids: string[], provider: string, model: string, reset: boolean) => {
+      for (const id of ids) {
+        db.prepare("UPDATE bots SET provider = ?, model = ? WHERE id = ?").run(provider, model, id);
+        if (reset) resetSession(id);
+      }
+    }),
+    moveBot: db.transaction((bot: ChatBot, previousCwd: string) => {
+      if (bot.cwd !== previousCwd) resetSession(bot.id);
+      db.prepare("UPDATE bots SET projectId = ?, folderId = ?, cwd = ? WHERE id = ?").run(
+        bot.projectId ?? null,
+        bot.folderId ?? null,
+        bot.cwd,
+        bot.id,
+      );
+    }),
+    hasTurns(id: number) {
+      return !!db.prepare("SELECT 1 FROM turns WHERE chatId=? LIMIT 1").get(id);
+    },
+    isArchived(id: number) {
+      return !!db
+        .prepare(
+          `SELECT 1 FROM chats c JOIN bots b ON b.id=c.botId
+        WHERE c.id=? AND (b.archived=1 OR EXISTS(SELECT 1 FROM chats WHERE botId=b.id AND id>c.id))`,
+        )
+        .get(id);
+    },
+    archives() {
+      return db
+        .prepare<[], Omit<ArchiveEntry, "deleted"> & { deleted: number }>(
+          `
+        SELECT c.id,b.id AS botId,b.name,b.avatar,b.archived AS deleted,
+          (SELECT prompt FROM turns WHERE chatId=c.id ORDER BY id LIMIT 1) AS prompt,
+          (SELECT count(*) FROM turns WHERE chatId=c.id) AS count
+        FROM chats c JOIN bots b ON b.id=c.botId
+        WHERE (b.archived=1 OR c.id < (SELECT max(id) FROM chats WHERE botId=b.id))
+          AND EXISTS (SELECT 1 FROM turns WHERE chatId=c.id)
+        ORDER BY c.id DESC`,
+        )
+        .all()
+        .map((row) => ({ ...row, deleted: !!row.deleted }));
+    },
+    newChat,
+    currentChat(botId: string) {
+      return db
+        .prepare<[string], { id: number; sessionId: string | null }>(
+          `SELECT chats.id, chats.sessionId FROM chats JOIN bots ON chats.botId = bots.id
+        WHERE bots.id = ? AND bots.archived = 0 ORDER BY chats.id DESC LIMIT 1`,
+        )
+        .get(botId);
+    },
+    setSession(chatId: number, sessionId: string | null) {
+      db.prepare("UPDATE chats SET sessionId = ? WHERE id = ?").run(sessionId, chatId);
+    },
+    append(id: number, parts: Part[]) {
+      db.prepare("INSERT INTO turnChunks (turnId,parts) VALUES (?,?)").run(id, JSON.stringify(parts));
+    },
+    history(chatId: number, currentSessionOnly = false): Turn[] {
+      const after = currentSessionOnly
+        ? db
+            .prepare<[number], { contextAfter: number }>("SELECT contextAfter FROM chats WHERE id = ?")
+            .get(chatId)!.contextAfter
+        : 0;
+      return db
+        .prepare<[number, number], Omit<Turn, "parts"> & { parts: string }>(
+          "SELECT id, prompt, sender, parts, status, error FROM turns WHERE chatId = ? AND id > ? ORDER BY id",
+        )
+        .all(chatId, after)
+        .map((row) => {
+          const parts: Part[] = JSON.parse(row.parts);
+          if (row.status === "running" || row.status === "stopped") {
+            for (const chunk of db
+              .prepare<
+                [number],
+                { parts: string }
+              >("SELECT parts FROM turnChunks WHERE turnId=? ORDER BY id")
+              .all(row.id))
+              for (const part of JSON.parse(chunk.parts)) appendPart(parts, part);
+          }
+          return {
+            ...row,
+            parts,
+            sender: row.sender ?? undefined,
+            error: row.error ?? undefined,
+          };
+        });
+    },
+    start(chatId: number, prompt: string, sender?: string): Turn {
+      const { lastInsertRowid } = db
+        .prepare("INSERT INTO turns (chatId, prompt, sender) VALUES (?, ?, ?)")
+        .run(chatId, prompt, sender ?? null);
+      return { id: Number(lastInsertRowid), prompt, sender, parts: [], status: "running" };
+    },
+    save: db.transaction((turn: Turn) => {
+      db.prepare("DELETE FROM turnChunks WHERE turnId=?").run(turn.id);
+      db.prepare("UPDATE turns SET parts = ?, status = ?, error = ? WHERE id = ?").run(
+        JSON.stringify(turn.parts),
+        turn.status,
+        turn.error ?? null,
+        turn.id,
+      );
+    }),
+  };
+}

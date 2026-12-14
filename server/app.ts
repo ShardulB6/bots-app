@@ -1,0 +1,623 @@
+import { EventEmitter } from "node:events";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, resolve } from "node:path";
+import { Hono } from "hono";
+import { streamSSE } from "hono/streaming";
+import { resolveBotProjectId, resolveSpeakingBot, type Bot } from "../shared/bots.ts";
+import {
+  appendPart,
+  type Part,
+  type Approval,
+  botRemoval,
+  groupCandidates,
+  type ChatBot,
+  type ChatEvent,
+} from "../shared/chat.ts";
+import { marketServer, serversFor } from "../shared/market.ts";
+import type { McpServerDraft } from "../web/market/mcpServerForm.ts";
+import { BOT_SPRITES } from "../web/bots/sprites.ts";
+import { botMcp, type McpRequest } from "./botMcp.ts";
+import { botPrompt } from "./botPrompt.ts";
+import type { openDb } from "./db.ts";
+import { botNotes, InvalidNotes } from "./notes.ts";
+import { acp } from "./providers/acp.ts";
+import { SessionUnavailable, type Provider } from "./providers/provider.ts";
+
+function isDirectory(path: string) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+const field = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+const directory = (value: string) => resolve(value.replace(/^~(?=\/|$)/, homedir()));
+
+export function createApp(
+  db: ReturnType<typeof openDb>,
+  builtins: Provider[],
+  notesDir: string,
+  port = 4321,
+) {
+  const app = new Hono();
+  const providers = () => [...builtins, ...db.agents().map(acp)];
+  const updates = new EventEmitter();
+  let version = 0;
+  const running = new Map<
+    string,
+    { controller: AbortController; token: string; bot: ChatBot; speaker: Bot }
+  >();
+  const approvals = new Map<string, { request: Approval; finish: (allow: boolean) => void }>();
+  const activity = () => ({
+    running: [...running.keys()],
+    approvals: [...approvals.values()].map((a) => a.request),
+  });
+  function approval(bot: ChatBot, signal: AbortSignal, title: string, input: unknown) {
+    if (signal.aborted) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const id = crypto.randomUUID();
+      const decline = () => finish(false);
+      const timer = setTimeout(decline, 5 * 60_000);
+      function finish(allow: boolean) {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", decline);
+        approvals.delete(id);
+        updates.emit("activity");
+        resolve(allow);
+      }
+      signal.addEventListener("abort", decline, { once: true });
+      approvals.set(id, { request: { id, bot: bot.name, cwd: bot.cwd, title, input }, finish });
+      updates.emit("activity");
+    });
+  }
+  let closing = false;
+  function close() {
+    closing = true;
+    for (const { controller } of running.values()) controller.abort();
+    if (!running.size) db.close();
+  }
+
+  app.use("*", async (c, next) => {
+    const url = new URL(c.req.url);
+    const origin = c.req.header("origin");
+    if (!["localhost", "127.0.0.1"].includes(url.hostname) || (origin && origin !== url.origin)) {
+      return c.json({ error: "Local requests only." }, 403);
+    }
+    if (c.req.method === "POST" && c.req.header("content-type")?.split(";")[0] !== "application/json") {
+      return c.json({ error: "Expected JSON." }, 415);
+    }
+    await next();
+    const workspaceWrite =
+      /^\/api\/(projects|folders|providers)(\/|$)/.test(url.pathname) ||
+      /^\/api\/bots(\/[^/]+\/(settings|remove|location|provider|avatar))?$/.test(url.pathname);
+    if (c.req.method === "POST" && c.res.ok && workspaceWrite) {
+      updates.emit("live", { version: ++version, workspaceChanged: true });
+    }
+  });
+
+  app.get("/api/bots", (c) =>
+    c.json({
+      bots: db.bots(),
+      projects: db.projects(),
+      folders: db.folders(),
+      providers: providers().map(({ id, name, command }) => ({ id, name, command })),
+    }),
+  );
+
+  app.get("/api/archives", (c) => c.json(db.archives()));
+  app.get("/api/archives/:id", (c) => {
+    const id = Number(c.req.param("id"));
+    if (!Number.isSafeInteger(id) || !db.isArchived(id))
+      return c.json({ error: "Archive not found." }, 404);
+    return c.json(db.history(id));
+  });
+  app.post("/api/approvals/:id", async (c) => {
+    const body = await c.req.json<{ allow: boolean }>().catch(() => null);
+    const pending = approvals.get(c.req.param("id"));
+    if (!pending) return c.json({ error: "This request has expired." }, 404);
+    if (typeof body?.allow !== "boolean") return c.json({ error: "Choose Allow or Deny." }, 400);
+    pending.finish(body.allow);
+    return c.body(null, 204);
+  });
+  app.get("/api/market", (c) => c.json(db.servers()));
+  app.post("/api/market", async (c) => {
+    const body = await c.req
+      .json<{ draft: McpServerDraft; previous?: string; botIds: string[] | null }>()
+      .catch(() => null);
+    if (!body) return c.json({ error: "Invalid server settings." }, 400);
+    const servers = db.servers();
+    const previous = servers.find((s) => s.name === body.previous);
+    if (body.previous && !previous) return c.json({ error: "Server not found." }, 404);
+    const taken = new Set(servers.filter((s) => s !== previous).map((s) => s.name));
+    const server = marketServer(body.draft, previous, taken, body.botIds, db.bots());
+    if (typeof server === "string") return c.json({ error: server }, 400);
+    db.saveServer(server, previous?.name);
+    return c.json(server, previous ? 200 : 201);
+  });
+  app.post("/api/market/:name/:action{enabled|remove}", async (c) => {
+    const body = await c.req.json<{ enabled: boolean }>().catch(() => null);
+    const server = db.servers().find((s) => s.name === c.req.param("name"));
+    if (!server) return c.json({ error: "Server not found." }, 404);
+    if (c.req.param("action") === "remove") db.removeServer(server.name);
+    else {
+      if (typeof body?.enabled !== "boolean") return c.json({ error: "Select on or off." }, 400);
+      if (body.enabled && server.botIds?.length === 0)
+        return c.json({ error: "Choose which bots can use this server first." }, 400);
+      db.saveServer({ ...server, enabled: body.enabled });
+    }
+    return c.body(null, 204);
+  });
+
+  app.get("/api/providers/:id/status", async (c) => {
+    const provider = providers().find((p) => p.id === c.req.param("id"));
+    if (!provider) return c.json({ error: "Provider not found." }, 404);
+    try {
+      return c.json(await provider.check());
+    } catch {
+      return c.json({ state: "error", detail: "Check the CLI version and try again.", models: [] });
+    }
+  });
+
+  app.post("/api/providers", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const name = field(body?.name);
+    const command = body?.command;
+    const id = field(body?.id);
+    if (
+      !name ||
+      !Array.isArray(command) ||
+      !field(command[0]) ||
+      !command.every((word) => typeof word === "string" && !word.includes("\0"))
+    ) {
+      return c.json({ error: "Enter an agent name and command." }, 400);
+    }
+    const current = db.agents().find((a) => a.id === id);
+    if (id && !current) return c.json({ error: "Agent not found." }, 404);
+    if (providers().some((p) => p.id !== id && p.name.toLowerCase() === name.toLowerCase()))
+      return c.json({ error: "That provider name is already taken." }, 409);
+    const changed = !!current && JSON.stringify(current.command) !== JSON.stringify(command);
+    if (changed && [...running.values()].some((t) => t.speaker.provider === id))
+      return c.json({ error: "Stop this agent’s replies first." }, 409);
+    const agent = { id: id || crypto.randomUUID(), name, command };
+    db.saveAgent(agent.id, name, command, changed);
+    return c.json(agent, id ? 200 : 201);
+  });
+
+  app.post("/api/providers/:id/remove", (c) => {
+    const id = c.req.param("id");
+    if (!db.agents().some((agent) => agent.id === id)) return c.json({ error: "Agent not found." }, 404);
+    if (db.bots().some((b) => b.provider === id))
+      return c.json({ error: "Switch bots using this agent to another provider first." }, 409);
+    db.removeAgent(id);
+    return c.body(null, 204);
+  });
+
+  app.post("/api/projects", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const path = field(body?.cwd);
+    const cwd = directory(path);
+    if (!path || !isDirectory(cwd))
+      return c.json({ error: "Choose an existing project directory." }, 400);
+    if (db.projects().some((project) => project.cwd === cwd)) {
+      return c.json({ error: "That directory is already a project." }, 409);
+    }
+    const project = { id: crypto.randomUUID(), name: field(body?.name) || basename(cwd) || cwd, cwd };
+    db.createProject(project);
+    return c.json(project, 201);
+  });
+
+  app.post("/api/folders", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const name = field(body?.name);
+    const projectId = field(body?.projectId);
+    if (!name) return c.json({ error: "Enter a folder name." }, 400);
+    if (!db.projects().some((project) => project.id === projectId)) {
+      return c.json({ error: "Project not found." }, 404);
+    }
+    const folder = { id: crypto.randomUUID(), projectId, name };
+    db.createFolder(folder);
+    return c.json(folder, 201);
+  });
+
+  app.post("/api/:kind{projects|folders}/:id/:action{rename|remove}", async (c) => {
+    const { kind, id, action } = c.req.param();
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const name = field(body?.name);
+    if (action === "rename" && !name) return c.json({ error: "Enter a name." }, 400);
+    if (kind === "projects") {
+      if (!db.projects().some((project) => project.id === id))
+        return c.json({ error: "Project not found." }, 404);
+      if (action === "remove") db.removeProject(id);
+      else db.renameProject(id, name);
+    } else {
+      const folder = db.folders().find((folder) => folder.id === id);
+      if (!folder) return c.json({ error: "Folder not found." }, 404);
+      if (action === "remove") db.removeFolder(folder);
+      else db.renameFolder(id, name);
+    }
+    return c.body(null, 204);
+  });
+
+  function location(body: Record<string, unknown>, fallback: string) {
+    if ([body.projectId, body.folderId].some((id) => id != null && typeof id !== "string")) {
+      return { error: "Invalid location." };
+    }
+    const projectId = field(body.projectId) || undefined;
+    const folderId = field(body.folderId) || undefined;
+    if (projectId && folderId) return { error: "Select one project or folder." };
+    const parent = resolveBotProjectId(db.folders(), { projectId, folderId });
+    const project = db.projects().find((project) => project.id === parent);
+    if ((projectId || folderId) && !project) return { error: "Project or folder not found." };
+    const path = field(body.cwd) || fallback;
+    const cwd = project?.cwd ?? (path ? directory(path) : "");
+    if (!cwd || !isDirectory(cwd)) return { error: "Choose an existing working folder." };
+    return { projectId, folderId, cwd };
+  }
+
+  app.post("/api/bots/:id/settings", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const bots = db.bots();
+    const bot = bots.find((b) => b.id === c.req.param("id"));
+    if (!bot) return c.json({ error: "Bot not found." }, 404);
+    const name = field(body?.name);
+    if (!name) return c.json({ error: bot.members ? "Enter a group name." : "Enter a bot name." }, 400);
+    if (typeof body?.role !== "string") return c.json({ error: "Invalid role." }, 400);
+    if (bots.some((b) => b.id !== bot.id && b.name.toLowerCase() === name.toLowerCase()))
+      return c.json({ error: "A bot or group already uses that name." }, 409);
+    const role = body.role.trim();
+    const updated = { ...bot, name, role };
+    if (
+      bot.members &&
+      body.members !== undefined &&
+      JSON.stringify(bot.members) !== JSON.stringify(body.members)
+    ) {
+      const { members } = body;
+      const folders = db.folders();
+      const candidates = groupCandidates(bots, folders, resolveBotProjectId(folders, bot));
+      if (
+        !Array.isArray(members) ||
+        !members.length ||
+        new Set(members).size !== members.length ||
+        !members.every((id) => candidates.some((b) => b.id === id))
+      )
+        return c.json({ error: "Choose distinct members in this group’s project." }, 400);
+      if (running.has(bot.id))
+        return c.json({ error: "Stop this group’s reply before changing members." }, 409);
+      const lead = candidates.find((b) => b.id === members[0])!;
+      Object.assign(updated, { members, provider: lead.provider, model: lead.model });
+    }
+    db.updateBot(updated, bot.members?.[0]);
+    return c.json(updated);
+  });
+
+  app.post("/api/bots/:id/remove", (c) => {
+    const bots = db.bots();
+    const bot = bots.find((b) => b.id === c.req.param("id"));
+    if (!bot) return c.json({ error: "Bot not found." }, 404);
+    const removal = botRemoval(bots, bot);
+    const busy = [...removal.archived, ...removal.groups.map((g) => g.group)].find((b) =>
+      running.has(b.id),
+    );
+    if (busy)
+      return c.json({ error: `Stop the reply in ${busy.name} before deleting ${bot.name}.` }, 409);
+    db.archiveBots(removal);
+    return c.json(db.bots());
+  });
+
+  app.post("/api/bots/:id/location", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body))
+      return c.json({ error: "Invalid location." }, 400);
+    const id = c.req.param("id");
+    const bot = db.bots().find((bot) => bot.id === id);
+    if (!bot) return c.json({ error: "Bot not found." }, 404);
+    if (running.has(id)) return c.json({ error: "Stop the current reply before moving this bot." }, 409);
+    const place = location(body, bot.cwd);
+    if (place.error !== undefined) return c.json({ error: place.error }, 400);
+    const moved = { ...bot, ...place };
+    const folders = db.folders();
+    const destination = resolveBotProjectId(folders, moved);
+    const conflict = db
+      .bots()
+      .find(
+        (b) =>
+          (b.members?.includes(id) || bot.members?.includes(b.id)) &&
+          resolveBotProjectId(folders, b) !== destination,
+      );
+    if (conflict)
+      return c.json(
+        {
+          error: `Keep this chat in the same project as ${conflict.name}. Remove the group membership before moving projects.`,
+        },
+        409,
+      );
+    db.moveBot(moved, bot.cwd);
+    return c.json(moved);
+  });
+
+  app.post("/api/bots/:id/provider", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const provider = field(body?.provider);
+    if (!providers().some((p) => p.id === provider)) return c.json({ error: "Choose a provider." }, 400);
+    const bots = db.bots();
+    const bot = bots.find((b) => b.id === c.req.param("id"));
+    if (!bot || bot.members) return c.json({ error: "Choose an individual bot." }, 400);
+    const affected = bots.filter((b) => resolveSpeakingBot(bots, b.id)?.speaker.id === bot.id);
+    if (affected.some((b) => running.has(b.id)))
+      return c.json({ error: "Stop the bot’s replies first." }, 409);
+    db.changeProvider(
+      affected.map((b) => b.id),
+      provider,
+      field(body?.model),
+      provider !== bot.provider,
+    );
+    return c.body(null, 204);
+  });
+
+  app.post("/api/bots/:id/avatar", async (c) => {
+    const body = await c.req.json<{ avatar: string | null }>().catch(() => null);
+    const bot = db.bots().find((bot) => bot.id === c.req.param("id"));
+    if (!bot || bot.members) return c.json({ error: "Choose an individual bot." }, 400);
+    if (!body || (body.avatar !== null && !BOT_SPRITES.some((s) => s.name === body?.avatar)))
+      return c.json({ error: "Choose an avatar." }, 400);
+    db.setAvatar(bot.id, body.avatar);
+    return c.body(null, 204);
+  });
+
+  app.post("/api/bots", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const name = field(body?.name);
+    if (!body || !name) return c.json({ error: "Enter a bot name." }, 400);
+    const { members } = body;
+    if (
+      members !== undefined &&
+      (!Array.isArray(members) || !members.length || new Set(members).size !== members.length)
+    ) {
+      return c.json({ error: "Choose one or more distinct bots for this group." }, 400);
+    }
+    const bots = db.bots();
+    if (bots.some((b) => b.name.toLowerCase() === name.toLowerCase()))
+      return c.json({ error: "A bot or group already uses that name." }, 409);
+    const lead = members ? bots.find((bot) => bot.id === members[0]) : undefined;
+    const place = location(body, lead?.cwd ?? "");
+    if (place.error !== undefined) return c.json({ error: place.error }, 400);
+    if (members) {
+      const folders = db.folders();
+      const candidates = groupCandidates(bots, folders, resolveBotProjectId(folders, place));
+      if (!members.every((id) => candidates.some((bot) => bot.id === id))) {
+        return c.json({ error: "Choose individual bots from the group’s project." }, 400);
+      }
+    }
+    const provider =
+      lead?.provider ?? (body.provider === undefined ? builtins[0].id : field(body.provider));
+    if (!providers().some((p) => p.id === provider)) return c.json({ error: "Choose a provider." }, 400);
+    const avatar = members ? undefined : field(body.avatar) || undefined;
+    if (avatar && !BOT_SPRITES.some((s) => s.name === avatar))
+      return c.json({ error: "Choose an avatar." }, 400);
+    const id = crypto.randomUUID();
+    const bot: ChatBot = {
+      avatar,
+      id,
+      name,
+      ...place,
+      role: field(body.role),
+      members,
+      model: lead ? lead.model : field(body.model),
+      provider,
+    };
+    db.createBot(bot);
+    return c.json(bot, 201);
+  });
+
+  app.on(["GET", "POST"], "/api/bots/:id/notes", async (c) => {
+    const id = c.req.param("id");
+    const resolved = resolveSpeakingBot(db.bots(), id);
+    if (!resolved) return c.json({ error: "Bot not found." }, 404);
+    const notes = botNotes(notesDir, resolved.speaker.id);
+    try {
+      if (c.req.method === "GET") return c.json({ notes: notes.read() });
+      const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+      if (body?.previous !== undefined && body.previous !== notes.read()) {
+        return c.json(
+          {
+            error: "These notes changed while you were editing. Reopen them to see the latest version.",
+          },
+          409,
+        );
+      }
+      return c.json({ notes: notes.save(body?.notes) });
+    } catch (error) {
+      return c.json({ error: (error as Error).message }, error instanceof InvalidNotes ? 400 : 500);
+    }
+  });
+
+  app.get("/api/mcp/:token", (c) => c.body(null, 405, { Allow: "POST" }));
+  app.post("/api/mcp/:token", async (c) => {
+    const message = await c.req.json<McpRequest>().catch(() => null);
+    const active = [...running.values()].find((turn) => turn.token === c.req.param("token"));
+    if (!active || active.controller.signal.aborted) return c.notFound();
+    const { bot, speaker } = active;
+    return botMcp(
+      c,
+      message,
+      speaker.name,
+      botNotes(notesDir, speaker.id),
+      async (name, prompt, callSignal) => {
+        const bots = db.bots();
+        const matches = bots.filter((candidate) => candidate.name.toLowerCase() === name.toLowerCase());
+        const members = matches.filter((candidate) => bot.members?.includes(candidate.id));
+        const targets = members.length ? members : matches;
+        if (!targets.length) throw new Error(`No bot or group chat is named “${name}”.`);
+        if (targets.length > 1) throw new Error(`More than one bot or group chat is named “${name}”.`);
+        const target = targets[0];
+        if (target.id === bot.id || target.id === speaker.id)
+          throw new Error("You cannot message yourself.");
+        const signal = AbortSignal.any([active.controller.signal, callSignal]);
+        signal.throwIfAborted();
+        const started = startReply(bots, target, prompt, bot.name, signal);
+        if ("error" in started) throw new Error(started.error);
+        const turn = await started.done;
+        if (turn.status === "stopped") throw new Error(`${target.name} was stopped.`);
+        if (turn.status === "error") throw new Error(turn.error);
+        const text = turn.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+        return { bot: target.name, reply: text };
+      },
+    );
+  });
+
+  // Browser windows share a single stream. Snapshots and deltas use the same revision.
+  function publish(botId: string, event: ChatEvent) {
+    updates.emit("live", { version: ++version, botId, event });
+  }
+  updates.on("activity", () => updates.emit("live", { version: ++version, activity: activity() }));
+  app.get("/api/snapshot", (c) => {
+    const id = c.req.query("bot");
+    const chat = id && db.currentChat(id);
+    if (id && !chat) return c.json({ error: "Bot not found." }, 404);
+    return c.json({ version, ...activity(), history: chat ? db.history(chat.id) : [] });
+  });
+  app.get("/api/live", (c) =>
+    streamSSE(c, async (stream) => {
+      const send = (value: unknown) => stream.writeSSE({ data: JSON.stringify(value) });
+      await new Promise<void>((resolve) => {
+        updates.on("live", send);
+        stream.onAbort(() => {
+          updates.off("live", send);
+          resolve();
+        });
+        void send({ version, activity: activity() });
+      });
+    }),
+  );
+
+  app.post("/api/bots/:id/new", (c) => {
+    const id = c.req.param("id");
+    const chat = db.currentChat(id);
+    if (!chat) return c.json({ error: "Bot not found." }, 404);
+    if (running.has(id)) return c.json({ error: "Stop the current reply first." }, 409);
+    if (!db.hasTurns(chat.id)) return c.body(null, 204);
+    db.newChat(id);
+    publish(id, { history: [] });
+    return c.body(null, 204);
+  });
+
+  app.post("/api/bots/:id/stop", (c) => {
+    running.get(c.req.param("id"))?.controller.abort();
+    return c.body(null, 204);
+  });
+
+  function startReply(
+    bots: ChatBot[],
+    bot: ChatBot,
+    prompt: string,
+    sender?: string,
+    parent?: AbortSignal,
+  ) {
+    // A waiting caller is still running, so cycles fail here instead of deadlocking.
+    if (running.has(bot.id)) return { error: `${bot.name} is already replying.` };
+    const resolved = resolveSpeakingBot(bots, bot.id);
+    if (!resolved) return { error: "This group has no available lead." };
+    return { done: reply(bot, resolved.speaker, botPrompt(bots, bot.id), prompt, sender, parent) };
+  }
+
+  async function reply(
+    bot: ChatBot,
+    speaker: Bot,
+    identity: string,
+    prompt: string,
+    sender?: string,
+    parent?: AbortSignal,
+  ) {
+    const chat = db.currentChat(bot.id) ?? db.newChat(bot.id);
+    const turn = db.start(chat.id, prompt, sender);
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    parent?.addEventListener("abort", stop, { once: true });
+    const token = crypto.randomUUID();
+    running.set(bot.id, { controller, token, bot, speaker });
+    updates.emit("activity");
+    publish(bot.id, { turn });
+    // Persist and stream just the new parts. The final save compacts them once.
+    let batch: Part[] = [];
+    let pending: NodeJS.Timeout | undefined;
+    function flush() {
+      pending = undefined;
+      if (turn.status === "running") {
+        db.append(turn.id, batch);
+        publish(bot.id, { delta: { id: turn.id, parts: batch } });
+        batch = [];
+      } else {
+        db.save(turn);
+        publish(bot.id, { turn });
+      }
+    }
+    try {
+      const notes = botNotes(notesDir, speaker.id).read();
+      const provider = providers().find((p) => p.id === speaker.provider);
+      if (!provider) throw new Error("Choose an available provider for this bot.");
+      await provider.run(
+        {
+          cwd: bot.cwd,
+          approve: (title, input) => approval(bot, controller.signal, title, input),
+          model: speaker.model,
+          systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
+          mcpServers: serversFor(db.servers(), bot.id, speaker.id),
+          mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
+          sessionId: chat.sessionId,
+          history: () => db.history(chat.id, true).slice(0, -1),
+          prompt: turn.prompt,
+        },
+        (event) => {
+          if (controller.signal.aborted) return;
+          if (event.type === "session") {
+            db.setSession(chat.id, event.id);
+            return;
+          }
+          appendPart(turn.parts, event);
+          appendPart(batch, event);
+          pending ??= setTimeout(flush, 40);
+        },
+        controller.signal,
+      );
+      turn.status = "done";
+    } catch (error) {
+      turn.status = "error";
+      turn.error = error instanceof Error ? error.message : String(error);
+      if (chat.sessionId && error instanceof SessionUnavailable) {
+        db.setSession(chat.id, null);
+        turn.error += " Send another message to start a fresh session.";
+      }
+    } finally {
+      if (controller.signal.aborted) {
+        turn.status = "stopped";
+        delete turn.error;
+      }
+      parent?.removeEventListener("abort", stop);
+      running.delete(bot.id);
+      // A CLI can exit while a permission request or a delegated turn is outstanding.
+      controller.abort();
+      updates.emit("activity");
+      clearTimeout(pending);
+      flush();
+      if (closing && !running.size) db.close();
+    }
+    return turn;
+  }
+
+  app.post("/api/bots/:id/messages", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const prompt = field(body?.prompt);
+    if (!prompt) return c.json({ error: "Enter a message." }, 400);
+    const id = c.req.param("id");
+    const bots = db.bots();
+    const bot = bots.find((b) => b.id === id);
+    if (!bot) return c.json({ error: "Bot not found." }, 404);
+    const started = startReply(bots, bot, prompt);
+    if ("error" in started) return c.json({ error: started.error }, 409);
+    return c.body(null, 202);
+  });
+
+  return { app, close };
+}
