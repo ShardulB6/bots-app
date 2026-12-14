@@ -138,3 +138,32 @@ it("passes the built-in tools and both Market transports on a new ACP session", 
     { name: "local", command: "node", args: ["a b"], env: [{ name: "MODE", value: "test" }] },
   ]);
 });
+
+it.each([true, false])(
+  "handles ACP approval %s without granting permanent access or forcing an unadvertised model",
+  async (allow) => {
+    const { provider, request, calls } = fixture("permission");
+    const seen: unknown[] = [];
+    await provider.run(
+      {
+        ...request,
+        approve: async (...args) => {
+          seen.push(args);
+          return allow;
+        },
+      },
+      () => {},
+      new AbortController().signal,
+    );
+    expect(seen).toEqual([["Run", { command: "pwd" }]]);
+    expect(calls().map((c) => c.method)).toEqual([
+      "initialize",
+      "session/new",
+      "session/prompt",
+      undefined,
+    ]);
+    expect(calls().at(-1).result.outcome).toEqual(
+      allow ? { outcome: "selected", optionId: "once" } : { outcome: "cancelled" },
+    );
+  },
+);

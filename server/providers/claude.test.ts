@@ -40,6 +40,12 @@ it("resumes the saved session and sends the message on stdin", async () => {
       "--output-format",
       "stream-json",
       "--include-partial-messages",
+      "--permission-mode",
+      "acceptEdits",
+      "--input-format",
+      "stream-json",
+      "--permission-prompt-tool",
+      "stdio",
       "--append-system-prompt",
       "You are Atlas.",
       "--system-prompt-snapshot",
@@ -60,9 +66,12 @@ it("resumes the saved session and sends the message on stdin", async () => {
       "--resume",
       "saved",
     ],
-    { cwd: "/project", signal },
+    { cwd: "/project" },
   );
-  expect(child.stdin.read().toString()).toBe("--help\nHello");
+  expect(JSON.parse(child.stdin.read().toString())).toMatchObject({
+    type: "user",
+    message: { role: "user", content: "--help\nHello" },
+  });
   child.stdout.write('{"type":"result","subtype":"success","result":"Hi"}\n');
   child.emit("close", 0);
   await reply;
@@ -110,4 +119,31 @@ it("reports unsuccessful or incomplete responses", () => {
   const stream = claudeStream(() => {});
   expect(() => stream.line('{"type":"result","is_error":true,"result":"Sign in"}')).toThrow("Sign in");
   expect(() => stream.finish()).toThrow("without a result");
+});
+
+it.each([true, false])("returns a one-time Claude Market tool decision (%s)", async (allow) => {
+  const respond = vi.fn();
+  const approve = vi.fn(async () => allow);
+  const stream = claudeStream(() => {}, approve);
+  const input = { query: "example" };
+  stream.line(
+    JSON.stringify({
+      type: "control_request",
+      request_id: "req",
+      request: { subtype: "can_use_tool", tool_name: "mcp__docs__search", input },
+    }),
+    respond,
+  );
+  await Promise.resolve();
+  expect(approve).toHaveBeenCalledWith("mcp__docs__search", input);
+  expect(respond).toHaveBeenCalledWith({
+    type: "control_response",
+    response: {
+      subtype: "success",
+      request_id: "req",
+      response: allow
+        ? { behavior: "allow", updatedInput: input }
+        : { behavior: "deny", message: expect.any(String) },
+    },
+  });
 });

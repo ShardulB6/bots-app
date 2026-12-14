@@ -1,12 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   groupMembers,
   type ChatBot,
-  type ChatEvent,
+  type ArchiveEntry,
   type Turn,
   type Workspace,
 } from "../shared/chat.ts";
+import type { Bot } from "../shared/bots.ts";
+import { useLive } from "./live.ts";
+import { Approvals } from "./Approvals.tsx";
 import { BotAvatar } from "./bots/BotAvatar.tsx";
 import { Icon } from "./Icon.tsx";
 import { BotSettings } from "./bots/BotSettings.tsx";
@@ -34,9 +37,20 @@ function Brand() {
   );
 }
 
-function Messages({ bot, turns }: { bot: ChatBot; turns: Turn[] }) {
+const ToolDetails = memo(function ToolDetails({ name, input }: { name: string; input: unknown }) {
+  return (
+    <details className="rounded-xl border border-stone-200 px-3 py-1.5 text-sm">
+      <summary className="cursor-pointer font-mono">{name}</summary>
+      <pre className="mt-2 overflow-auto text-xs whitespace-pre-wrap">
+        {JSON.stringify(input, null, 2)}
+      </pre>
+    </details>
+  );
+});
+
+function Messages({ bot, turns, archived = false }: { bot: Bot; turns: Turn[]; archived?: boolean }) {
   const list = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
+  const follow = useRef(!archived);
   useEffect(() => {
     if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
   }, [turns]);
@@ -67,12 +81,7 @@ function Messages({ bot, turns }: { bot: ChatBot; turns: Turn[] }) {
                     {part.text}
                   </p>
                 ) : (
-                  <details key={i} className="rounded-xl border border-stone-200 px-3 py-1.5 text-sm">
-                    <summary className="cursor-pointer font-mono">{part.name}</summary>
-                    <pre className="mt-2 overflow-auto text-xs whitespace-pre-wrap">
-                      {JSON.stringify(part.input, null, 2)}
-                    </pre>
-                  </details>
+                  <ToolDetails key={i} name={part.name} input={part.input} />
                 ),
               )}
               {turn.status === "running" && (
@@ -85,6 +94,95 @@ function Messages({ bot, turns }: { bot: ChatBot; turns: Turn[] }) {
         ))}
       </div>
     </div>
+  );
+}
+
+function Archive({ done }: { done: () => void }) {
+  const [chats, setChats] = useState<ArchiveEntry[]>();
+  const [selected, select] = useState<ArchiveEntry>();
+  const [turns, setTurns] = useState<Turn[]>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    setError("");
+    const load = selected
+      ? api<Turn[]>("archives/" + selected.id).then((rows) => {
+          if (active) setTurns(rows);
+        })
+      : api<ArchiveEntry[]>("archives").then((rows) => {
+          if (active) setChats(rows);
+        });
+    load.catch((e) => {
+      if (active) setError(e.message);
+    });
+    return () => {
+      active = false;
+    };
+  }, [selected]);
+  return (
+    <main className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-center gap-3 border-b border-stone-200 px-5 py-3">
+        {selected && (
+          <button
+            className="button"
+            onClick={() => {
+              select(undefined);
+              setTurns(undefined);
+            }}
+          >
+            Back
+          </button>
+        )}
+        <h2 className="flex-1 truncate font-semibold">
+          {selected ? selected.name + " · Read only" : "Archived chats"}
+        </h2>
+        <button className="button" onClick={done}>
+          Done
+        </button>
+      </div>
+      {error ? (
+        <p className="m-auto" role="alert">
+          {error}
+        </p>
+      ) : selected ? (
+        turns?.length ? (
+          <Messages
+            archived
+            bot={{ id: selected.botId, name: selected.name, role: "", avatar: selected.avatar }}
+            turns={turns}
+          />
+        ) : (
+          <p className="m-auto text-stone-500">{turns ? "No messages in this chat." : "Loading…"}</p>
+        )
+      ) : (
+        <div className="min-h-0 flex-1 overflow-auto p-5">
+          <div className="mx-auto max-w-3xl divide-y divide-stone-200">
+            {chats?.length ? (
+              chats.map((chat) => (
+                <button
+                  key={chat.id}
+                  className="block w-full rounded-lg p-3 text-left hover:bg-stone-100"
+                  onClick={() => select(chat)}
+                >
+                  <span className="float-right text-xs text-stone-500">
+                    {chat.count} {chat.count === 1 ? "turn" : "turns"}
+                  </span>
+                  <strong>{chat.name}</strong>
+                  {chat.deleted && <span className="ml-2 text-xs text-stone-500">Deleted</span>}
+                  <span className="block truncate text-sm text-stone-600">
+                    {chat.prompt ?? "Empty chat"}
+                  </span>
+                </button>
+              ))
+            ) : (
+              <p className="mt-10 text-center text-stone-500">
+                {chats ? "No archived chats yet." : "Loading…"}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+    </main>
   );
 }
 
@@ -101,17 +199,19 @@ function Chat({
   bot,
   members,
   providers,
+  turns,
+  online,
   drafts,
   edit,
 }: {
   bot: ChatBot;
   members: ChatBot[];
   providers: Workspace["providers"];
+  turns: Turn[];
+  online?: boolean;
   drafts: Map<string, string>;
   edit: (editor: Editor) => void;
 }) {
-  const [turns, setTurns] = useState<Turn[]>([]);
-  const [online, setOnline] = useState<boolean>();
   const [error, setError] = useState("");
   const [draft, setDraft] = useState(() => drafts.get(bot.id) ?? "");
   function writeDraft(value: string) {
@@ -126,21 +226,6 @@ function Chat({
     .map((member, index) => (index === 0 ? `${member.name} (lead)` : member.name))
     .join(", ");
   const path = "bots/" + bot.id;
-  useEffect(() => {
-    const source = new EventSource("/api/" + path + "/events");
-    source.onerror = () => setOnline(false);
-    source.onmessage = (e) => {
-      const event: ChatEvent = JSON.parse(e.data);
-      setOnline(true);
-      if ("history" in event) setTurns(event.history);
-      else
-        setTurns((prev) =>
-          prev.at(-1)?.id === event.turn.id ? [...prev.slice(0, -1), event.turn] : [...prev, event.turn],
-        );
-    };
-    return () => source.close();
-  }, [path]);
-
   async function action(route: "messages" | "stop" | "new") {
     if (busy) return;
     setBusy(true);
@@ -305,7 +390,8 @@ function App() {
   const [error, setError] = useState("");
   const [tabs, setTabs] = useState<Tabs>({ ids: [], active: null });
   const [market, setMarket] = useState(false);
-  const [running, setRunning] = useState<string[]>([]);
+  const [archive, setArchive] = useState(false);
+  const { running, history, online, approvals } = useLive(tabs.active ?? undefined);
   const [drafts] = useState(() => new Map<string, string>());
   const [menu, setMenu] = useState(false);
   const [editor, setEditor] = useState<Editor>();
@@ -331,12 +417,6 @@ function App() {
   useEffect(() => {
     if (data) sessionStorage.setItem("tabs", JSON.stringify(tabs));
   }, [data, tabs]);
-  useEffect(() => {
-    const source = new EventSource("/api/activity");
-    source.onmessage = (e) => setRunning(JSON.parse(e.data));
-    source.onerror = () => setRunning([]);
-    return () => source.close();
-  }, []);
   if (error) return <p role="alert">{error}</p>;
   if (!data) return null;
   const current = data.bots.find((bot) => bot.id === tabs.active);
@@ -344,6 +424,7 @@ function App() {
 
   function select(id: string) {
     setMarket(false);
+    setArchive(false);
     setTabs((prev) => openTab(prev, id));
     localStorage.setItem("bot", id);
     setMenu(false);
@@ -354,6 +435,7 @@ function App() {
       setLocation(next.location);
       if (first) {
         setMarket(false);
+        setArchive(false);
         requestAnimationFrame(() => nameInput.current?.focus());
         return;
       }
@@ -434,7 +516,7 @@ function App() {
         </div>
         <Sidebar
           data={data}
-          selected={market ? undefined : current?.id}
+          selected={market || archive ? undefined : current?.id}
           running={running}
           select={select}
           edit={edit}
@@ -455,27 +537,47 @@ function App() {
             tabs={tabs}
             bots={data.bots}
             running={running}
-            market={market}
+            market={market || archive}
             select={select}
             close={(id) => setTabs((prev) => closeTab(prev, id))}
           />
           <button
             className="button py-2! aria-pressed:bg-stone-200"
+            aria-pressed={archive}
+            title="Archived chats"
+            aria-label="Archived chats"
+            onClick={() => {
+              setArchive(!archive);
+              setMarket(false);
+            }}
+          >
+            <Icon name="archive" />
+            <span className="hidden lg:inline">Archive</span>
+          </button>
+          <button
+            className="button py-2! aria-pressed:bg-stone-200"
             aria-label="Market"
             aria-pressed={market}
             title="Market"
-            onClick={() => setMarket(!market)}
+            onClick={() => {
+              setArchive(false);
+              setMarket(!market);
+            }}
           >
             <Icon name="market" />
             <span className="hidden sm:inline">Market</span>
           </button>
           <ProvidersButton open={() => edit({ kind: "providers" })} />
         </header>
+        {approvals[0] && <Approvals key={approvals[0].id} request={approvals[0]} />}
+        {archive && <Archive done={() => setArchive(false)} />}
         {market && <Market bots={data.bots} done={() => setMarket(false)} />}
-        <div className={market ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
+        <div className={market || archive ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
           {current ? (
             <Chat
               key={current.id}
+              turns={history}
+              online={online}
               providers={data.providers}
               bot={current}
               members={groupMembers(data.bots, current)}
@@ -515,7 +617,14 @@ function App() {
           {editor.kind === "bot" ? (
             botForm
           ) : editor.kind === "settings" ? (
-            <BotSettings bot={editor.bot} bots={data.bots} cancel={cancel} save={saveBots} />
+            <BotSettings
+              folders={data.folders}
+              edit={edit}
+              bot={editor.bot}
+              bots={data.bots}
+              cancel={cancel}
+              save={saveBots}
+            />
           ) : editor.kind === "avatar" ? (
             <AvatarEditor
               bot={editor.bot}

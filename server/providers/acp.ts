@@ -14,7 +14,13 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import type { TurnServers } from "../../shared/market.ts";
 import type { ProviderInfo, ProviderStatus } from "../../shared/chat.ts";
-import type { Provider, ProviderEvent, TurnRequest } from "./provider.ts";
+import {
+  terminate,
+  SessionUnavailable,
+  type Provider,
+  type ProviderEvent,
+  type TurnRequest,
+} from "./provider.ts";
 
 function mcpServers(turn: TurnRequest, http?: boolean): McpServer[] {
   const pairs = (record: Record<string, string>) =>
@@ -85,7 +91,21 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
     let active: string | undefined;
     const update = emit && streamUpdates(emit);
     const connection = client({ name: "bots" })
-      .onRequest("session/request_permission", () => ({ outcome: { outcome: "cancelled" } }))
+      .onRequest("session/request_permission", async ({ params }) => {
+        const once = params.options.find((o) => o.kind === "allow_once");
+        if (
+          once &&
+          turn?.approve &&
+          params.sessionId === active &&
+          (await turn.approve(
+            params.toolCall.title ?? "Agent tool",
+            params.toolCall.rawInput ?? params.toolCall.locations,
+          ))
+        ) {
+          return { outcome: { outcome: "selected" as const, optionId: once.optionId } };
+        }
+        return { outcome: { outcome: "cancelled" as const } };
+      })
       .onNotification("session/update", ({ params }) => {
         // session/load may replay the entire chat before returning.
         if (active && params.sessionId === active) update?.(params.update);
@@ -98,9 +118,16 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
       );
     const stop = () => {
       connection.close();
-      if (!child.killed && child.exitCode === null) child.kill();
+      if (!child.killed) terminate(child);
     };
-    const timer = setTimeout(stop, 15000);
+    let timedOut = false;
+    const timer = setTimeout(
+      () => {
+        timedOut = true;
+        stop();
+      },
+      turn ? 180_000 : 15_000,
+    );
     signal?.addEventListener("abort", stop, { once: true });
     try {
       signal?.throwIfAborted();
@@ -148,7 +175,7 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
         if (typeof sessionId !== "string" || !sessionId)
           throw new Error("The agent did not return a session ID.");
         emit?.({ type: "session", id: sessionId });
-        if (turn.model) {
+        if (turn.model && models.length) {
           if (configId)
             await connection.agent.request("session/set_config_option", {
               sessionId,
@@ -177,6 +204,12 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
       }
       return { state: "ready", detail: detail ?? "Session available", models };
     } catch (error) {
+      if (timedOut)
+        throw new Error(
+          `${info.name} timed out while preparing the session. Check the agent and its MCP servers.`,
+        );
+      if (!active && turn?.sessionId && error instanceof RequestError && error.code === -32002)
+        throw new SessionUnavailable("The agent could not reopen the saved session.");
       if (error instanceof RequestError && error.code === -32000) {
         if (!turn) return signedOut;
         throw new Error(signedOut.detail);

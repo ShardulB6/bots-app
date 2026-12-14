@@ -1,6 +1,7 @@
 import type { MarketServer } from "../shared/market.ts";
 import Database from "better-sqlite3";
 import type { BotFolder } from "../shared/bots.ts";
+import { appendPart, type Part, type ArchiveEntry } from "../shared/chat.ts";
 import type { botRemoval, ChatBot, Project, Turn } from "../shared/chat.ts";
 
 export function openDb(filename: string) {
@@ -33,6 +34,12 @@ export function openDb(filename: string) {
       prompt TEXT NOT NULL, parts TEXT NOT NULL DEFAULT '[]',
       status TEXT NOT NULL DEFAULT 'running', error TEXT
     );
+    CREATE TABLE IF NOT EXISTS turnChunks (
+      id INTEGER PRIMARY KEY, turnId INTEGER NOT NULL REFERENCES turns(id), parts TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS chatsByBot ON chats(botId);
+    CREATE INDEX IF NOT EXISTS turnsByChat ON turns(chatId);
+    CREATE INDEX IF NOT EXISTS turnChunksByTurn ON turnChunks(turnId);
     UPDATE turns SET status = 'stopped' WHERE status = 'running';
   `);
 
@@ -176,9 +183,19 @@ export function openDb(filename: string) {
       });
       newChat(bot.id);
     }),
-    updateBot(id: string, name: string, role: string) {
-      db.prepare("UPDATE bots SET name = ?, role = ? WHERE id = ?").run(name, role, id);
-    },
+    updateBot: db.transaction((bot: ChatBot, previousLead?: string) => {
+      db.prepare(
+        "UPDATE bots SET name = ?, role = ?, model = ?, provider = ?, members = ? WHERE id = ?",
+      ).run(
+        bot.name,
+        bot.role,
+        bot.model ?? "",
+        bot.provider,
+        bot.members ? JSON.stringify(bot.members) : null,
+        bot.id,
+      );
+      if (previousLead !== bot.members?.[0]) resetSession(bot.id);
+    }),
     archiveBots: db.transaction(({ archived, groups }: ReturnType<typeof botRemoval>) => {
       // Retain the bot records and every chat, including their saved CLI session IDs.
       const removed = new Set(archived.map((bot) => bot.id));
@@ -208,13 +225,36 @@ export function openDb(filename: string) {
         if (reset) resetSession(id);
       }
     }),
-    moveBot(bot: ChatBot) {
+    moveBot: db.transaction((bot: ChatBot, previousCwd: string) => {
+      if (bot.cwd !== previousCwd) resetSession(bot.id);
       db.prepare("UPDATE bots SET projectId = ?, folderId = ?, cwd = ? WHERE id = ?").run(
         bot.projectId ?? null,
         bot.folderId ?? null,
         bot.cwd,
         bot.id,
       );
+    }),
+    isArchived(id: number) {
+      return !!db
+        .prepare(
+          `SELECT 1 FROM chats c JOIN bots b ON b.id=c.botId
+        WHERE c.id=? AND (b.archived=1 OR EXISTS(SELECT 1 FROM chats WHERE botId=b.id AND id>c.id))`,
+        )
+        .get(id);
+    },
+    archives() {
+      return db
+        .prepare<[], Omit<ArchiveEntry, "deleted"> & { deleted: number }>(
+          `
+        SELECT c.id,b.id AS botId,b.name,b.avatar,b.archived AS deleted,
+          (SELECT prompt FROM turns WHERE chatId=c.id ORDER BY id LIMIT 1) AS prompt,
+          (SELECT count(*) FROM turns WHERE chatId=c.id) AS count
+        FROM chats c JOIN bots b ON b.id=c.botId
+        WHERE b.archived=1 OR c.id < (SELECT max(id) FROM chats WHERE botId=b.id)
+        ORDER BY c.id DESC`,
+        )
+        .all()
+        .map((row) => ({ ...row, deleted: !!row.deleted }));
     },
     newChat,
     currentChat(botId: string) {
@@ -225,8 +265,11 @@ export function openDb(filename: string) {
         )
         .get(botId);
     },
-    setSession(chatId: number, sessionId: string) {
+    setSession(chatId: number, sessionId: string | null) {
       db.prepare("UPDATE chats SET sessionId = ? WHERE id = ?").run(sessionId, chatId);
+    },
+    append(id: number, parts: Part[]) {
+      db.prepare("INSERT INTO turnChunks (turnId,parts) VALUES (?,?)").run(id, JSON.stringify(parts));
     },
     history(chatId: number, currentSessionOnly = false): Turn[] {
       const after = currentSessionOnly
@@ -239,12 +282,24 @@ export function openDb(filename: string) {
           "SELECT id, prompt, sender, parts, status, error FROM turns WHERE chatId = ? AND id > ? ORDER BY id",
         )
         .all(chatId, after)
-        .map((row) => ({
-          ...row,
-          parts: JSON.parse(row.parts),
-          sender: row.sender ?? undefined,
-          error: row.error ?? undefined,
-        }));
+        .map((row) => {
+          const parts: Part[] = JSON.parse(row.parts);
+          if (row.status === "running" || row.status === "stopped") {
+            for (const chunk of db
+              .prepare<
+                [number],
+                { parts: string }
+              >("SELECT parts FROM turnChunks WHERE turnId=? ORDER BY id")
+              .all(row.id))
+              for (const part of JSON.parse(chunk.parts)) appendPart(parts, part);
+          }
+          return {
+            ...row,
+            parts,
+            sender: row.sender ?? undefined,
+            error: row.error ?? undefined,
+          };
+        });
     },
     start(chatId: number, prompt: string, sender?: string): Turn {
       const { lastInsertRowid } = db
@@ -252,13 +307,14 @@ export function openDb(filename: string) {
         .run(chatId, prompt, sender ?? null);
       return { id: Number(lastInsertRowid), prompt, sender, parts: [], status: "running" };
     },
-    save(turn: Turn) {
+    save: db.transaction((turn: Turn) => {
+      db.prepare("DELETE FROM turnChunks WHERE turnId=?").run(turn.id);
       db.prepare("UPDATE turns SET parts = ?, status = ?, error = ? WHERE id = ?").run(
         JSON.stringify(turn.parts),
         turn.status,
         turn.error ?? null,
         turn.id,
       );
-    },
+    }),
   };
 }

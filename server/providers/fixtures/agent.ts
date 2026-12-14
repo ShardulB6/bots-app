@@ -16,6 +16,7 @@ const menu = {
     },
   ],
 };
+let pendingId;
 for await (const line of createInterface({ input: process.stdin })) {
   appendFileSync(log, line + "\n");
   const { id, method, params } = JSON.parse(line);
@@ -24,6 +25,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({ method: "session/update", params: { sessionId: params.sessionId, update } });
   const chunk = (text: string) =>
     update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  if (id === "permission") {
+    send({ id: pendingId, result: { stopReason: "end_turn" } });
+    continue;
+  }
   switch (method) {
     case "initialize":
       reply({
@@ -49,6 +54,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "session/new":
       if (mode === "signed-out") send({ id, error: { code: -32000, message: "Auth required" } });
+      else if (mode === "permission") reply({ sessionId: "fresh" });
       else if (mode === "basic")
         reply({
           sessionId: "fresh",
@@ -68,6 +74,22 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({});
       break;
     case "session/prompt":
+      if (mode === "permission") {
+        pendingId = id;
+        send({
+          id: "permission",
+          method: "session/request_permission",
+          params: {
+            sessionId: params.sessionId,
+            toolCall: { toolCallId: "cmd", title: "Run", rawInput: { command: "pwd" } },
+            options: [
+              { optionId: "always", kind: "allow_always", name: "Always" },
+              { optionId: "once", kind: "allow_once", name: "Once" },
+            ],
+          },
+        });
+        break;
+      }
       chunk("Hello");
       if (mode === "wait") break;
       update({ sessionUpdate: "tool_call", toolCallId: "t", title: "Read", rawInput: { file: "a" } });

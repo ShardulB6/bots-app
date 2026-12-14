@@ -37,6 +37,8 @@ it.each([null, "saved"])(
       "codex",
       [
         "exec",
+        "--sandbox",
+        "workspace-write",
         ...(sessionId ? ["resume"] : []),
         "--json",
         "--skip-git-repo-check",
@@ -44,6 +46,8 @@ it.each([null, "saved"])(
         "developer_instructions=" + JSON.stringify('Role\n"Notes"'),
         "-c",
         'mcp_servers.bots.url="http://127.0.0.1:4321/api/mcp/turn"',
+        "-c",
+        "mcp_servers.bots.tool_timeout_sec=3600",
         "-c",
         'mcp_servers.docs={url="http://localhost:4313/mcp",http_headers={"X-Test"="hi"}}',
         "-c",
@@ -53,7 +57,7 @@ it.each([null, "saved"])(
         ...(sessionId ? [sessionId] : []),
         "-",
       ],
-      { cwd: "/project", signal },
+      { cwd: "/project" },
     );
     expect(child.stdin.read().toString()).toBe("--hello");
     child.stdout.write('{"type":"turn.completed"}\n');
@@ -121,4 +125,21 @@ it("checks the CLI login and lists only visible models", async () => {
     }),
   );
   expect(await codex.check()).toMatchObject({ state: "ready", models: ["shown"] });
+});
+
+it("separates successive Codex messages while joining updates to the same message", () => {
+  let text = "";
+  const stream = codexStream((e) => {
+    if (e.type === "text") text += e.text;
+  });
+  for (const [id, part] of [
+    ["a", "Hi"],
+    ["a", "Hi!"],
+    ["b", "Next."],
+  ]) {
+    stream.line(
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: part, id } }),
+    );
+  }
+  expect(text).toBe("Hi!\n\nNext.");
 });

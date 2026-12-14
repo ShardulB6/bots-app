@@ -1,7 +1,14 @@
-import { probe, runJsonLines, type Provider, type ProviderEvent } from "./provider.ts";
+import {
+  SessionUnavailable,
+  probe,
+  runJsonLines,
+  type Provider,
+  type ProviderEvent,
+} from "./provider.ts";
 
 export function codexStream(emit: (event: ProviderEvent) => void) {
   let complete = false;
+  let lastMessage: string | undefined;
   let error = "";
   const seen = new Set<string>();
   const messages = new Map<string, string>();
@@ -19,13 +26,26 @@ export function codexStream(emit: (event: ProviderEvent) => void) {
       if (!item || !record.type.startsWith("item.")) return;
       if (item.type === "agent_message") {
         const previous = messages.get(item.id) ?? "";
-        const text = item.text.slice(previous.length);
-        if (text) emit({ type: "text", text });
+        const text = item.text?.slice(previous.length);
+        if (text) {
+          emit({ type: "text", text: (lastMessage && lastMessage !== item.id ? "\n\n" : "") + text });
+          lastMessage = item.id;
+        }
         messages.set(item.id, item.text);
         return;
       }
       if (seen.has(item.id)) return;
       seen.add(item.id);
+      if (
+        [
+          "command_execution",
+          "mcp_tool_call",
+          "file_change",
+          "web_search",
+          "dynamic_tool_call",
+        ].includes(item.type)
+      )
+        lastMessage = undefined;
       switch (item.type) {
         case "command_execution":
           emit({ type: "tool", name: "Shell", input: item.command });
@@ -86,7 +106,7 @@ export const codex: Provider = {
     };
   },
   async run({ cwd, prompt, model, sessionId, systemPrompt, mcpUrl, mcpServers }, emit, signal) {
-    const args = ["exec"];
+    const args = ["exec", "--sandbox", "workspace-write"];
     if (sessionId) args.push("resume");
     args.push(
       "--json",
@@ -95,6 +115,8 @@ export const codex: Provider = {
       `developer_instructions=${JSON.stringify(systemPrompt)}`,
       "-c",
       `mcp_servers.bots.url=${JSON.stringify(mcpUrl)}`,
+      "-c",
+      "mcp_servers.bots.tool_timeout_sec=3600",
     );
     for (const [name, t] of Object.entries(mcpServers ?? {})) {
       const fields =
@@ -106,6 +128,17 @@ export const codex: Provider = {
     if (model) args.push("--model", model);
     if (sessionId) args.push(sessionId);
     args.push("-");
-    await runJsonLines("codex", args, cwd, prompt, signal, codexStream(emit));
+    try {
+      await runJsonLines("codex", args, cwd, prompt, signal, codexStream(emit));
+    } catch (error) {
+      if (
+        sessionId &&
+        /no (?:rollout|session|thread) found|(?:thread|session) (?:not found|does not exist)/i.test(
+          (error as Error).message,
+        )
+      )
+        throw new SessionUnavailable("Codex could not reopen the saved thread.");
+      throw error;
+    }
   },
 };

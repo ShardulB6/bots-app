@@ -5,11 +5,20 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { MAX_BOT_NOTES_CHARS, type BotFolder } from "../shared/bots.ts";
-import type { ChatBot, ChatEvent, Project, Workspace } from "../shared/chat.ts";
+import {
+  applyUpdate,
+  type ChatBot,
+  type ChatEvent,
+  type Project,
+  type Workspace,
+  type LiveUpdate,
+  type Snapshot,
+} from "../shared/chat.ts";
 import { createApp } from "./app.ts";
 import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL } from "./botPrompt.ts";
 import { openDb } from "./db.ts";
 import { fake } from "./providers/fake.ts";
+import { SessionUnavailable } from "./providers/provider.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -48,8 +57,8 @@ function start(filename = ":memory:") {
     expect(res.status).toBe(201);
     return (await res.json()) as T;
   }
-  async function create() {
-    const res = await post("", { name: "Atlas", role: "reviewer", model: "test" });
+  async function create(name = "Atlas") {
+    const res = await post("", { name, role: "reviewer", model: "test" });
     expect(res.status).toBe(201);
     return (await res.json()) as ChatBot;
   }
@@ -76,11 +85,11 @@ it("streams text and tool calls, then restores history and resumes after a resta
   expect(await read()).toEqual({ history: [] });
   expect((await first.post(`/${bot.id}/messages`, { prompt: "Hello" })).status).toBe(202);
   expect(await read()).toMatchObject({ turn: { status: "running", prompt: "Hello" } });
-  expect(await read()).toMatchObject({ turn: { status: "running", parts: [{ text: "Checking…\n" }] } });
+  expect(await read()).toMatchObject({ delta: { parts: [{ text: "Checking…\n" }] } });
   let event: ChatEvent;
   do {
     event = await read();
-  } while ("turn" in event && event.turn.status === "running");
+  } while ("delta" in event || ("turn" in event && event.turn.status === "running"));
   if (!("turn" in event)) throw new Error("Expected a completed turn");
   expect(event).toMatchObject({
     turn: {
@@ -124,7 +133,7 @@ it("streams text and tool calls, then restores history and resumes after a resta
 it("prevents overlapping turns and only stops the requested bot", async () => {
   const { post, create, db, run } = start();
   const a = await create();
-  const b = await create();
+  const b = await create("Beta");
   const send = (bot: ChatBot) => post(`/${bot.id}/messages`, { prompt: "hello" });
   await send(a);
   await send(b);
@@ -260,7 +269,7 @@ it("keeps a bot's Markdown across new chats, moves and restarts, and sends it on
   const filename = join(dir, "bots.sqlite");
   const first = start(filename);
   const bot = await first.create();
-  const other = await first.create();
+  const other = await first.create("Other");
   const path = `/${bot.id}/notes`;
   const notes = "# Review\n\n- Run tests  \n- Preserve indentation\n";
   expect(await (await first.app.request("/api/bots" + path)).json()).toEqual({ notes: "" });
@@ -298,7 +307,7 @@ it("validates editor writes, protects newer edits, and clears the file on empty 
 it("exposes the bot tools to the active turn and refreshes notes on resume", async () => {
   const { app, run, create, post, db } = start();
   const bot = await create();
-  const other = await create();
+  const other = await create("Other");
   const path = `/${bot.id}`;
   await post(path + "/notes", { notes: "Before" });
   await post(path + "/messages", { prompt: "Remember this for later" });
@@ -482,10 +491,10 @@ it("rejects empty, duplicate, unknown, nested, and other-project group members",
 });
 
 it("rejects bad tool arguments, self-messages and ambiguous targets without spawning another turn", async () => {
-  const { app, create, add, run, post } = start();
+  const { app, db, create, add, run, post } = start();
   const bot = await add<ChatBot>("bots", { name: "Sender" });
-  await create();
-  await create();
+  const legacy = await create();
+  db.createBot({ ...legacy, id: crypto.randomUUID(), name: "aTLAS" });
   await post(`/${bot.id}/messages`, { prompt: "Send" });
   const call = (args: object) => callTool(app, run.mock.calls[0][0].mcpUrl, args);
   for (const args of [
@@ -755,4 +764,186 @@ it("refuses deletion while a bot or affected group is replying", async () => {
     await vi.waitFor(() => expect(db.history(db.currentChat(id)!.id)[0].status).toBe("stopped"));
   }
   expect((await post("/" + bot.id + "/remove")).status).toBe(200);
+});
+
+it("gives new unfiled bots distinct workspaces and enforces active bot and group names", async () => {
+  const { create, post, add, notesDir } = start();
+  const atlas = await create();
+  const other = await create("Other");
+  expect(atlas.cwd).toBe(join(dirname(notesDir), "workspaces", atlas.id));
+  expect(readdirSync(atlas.cwd)).toEqual([]);
+  expect(other.cwd).not.toBe(atlas.cwd);
+  expect((await post("", { name: " atlas " })).status).toBe(409);
+  const group = await add<ChatBot>("bots", { name: "Crew", members: [atlas.id] });
+  expect((await post("/" + atlas.id + "/settings", { name: "ATLAS", role: "" })).status).toBe(200);
+  expect((await post("/" + other.id + "/settings", { name: "crew", role: "" })).status).toBe(409);
+  await post("/" + group.id + "/remove");
+  expect((await post("", { name: "crew" })).status).toBe(201);
+});
+
+it("keeps members in their project and resets context only when the lead or directory changes", async () => {
+  const { create, add, post, db } = start();
+  const a = await create();
+  const b = await create("Member");
+  const project = await add<Project>("projects", { cwd: tempDirectory() });
+  const group = await add<ChatBot>("bots", { name: "Crew", members: [a.id, b.id] });
+  const chat = db.currentChat(a.id)!;
+  const groupChat = db.currentChat(group.id)!;
+  db.setSession(groupChat.id, "old-lead");
+  db.setSession(chat.id, "old");
+  db.save({ ...db.start(chat.id, "past"), status: "done" });
+  const move = (bot: ChatBot, body: object) => post("/" + bot.id + "/location", body);
+  expect((await move(a, { cwd: a.cwd })).status).toBe(200);
+  expect(db.currentChat(a.id)?.sessionId).toBe("old");
+  for (const bot of [a, group]) expect((await move(bot, { projectId: project.id })).status).toBe(409);
+  const settings = (members: string[]) =>
+    post("/" + group.id + "/settings", { name: "Crew", role: "", members });
+  expect((await settings([b.id])).status).toBe(200);
+  expect(db.currentChat(group.id)?.sessionId).toBeNull();
+  expect((await move(a, { projectId: project.id })).status).toBe(200);
+  expect((await settings([a.id])).status).toBe(400);
+  expect(db.currentChat(a.id)?.sessionId).toBeNull();
+  expect(db.history(chat.id, true)).toEqual([]);
+  expect(db.history(chat.id)).toHaveLength(1);
+});
+
+it("streams a keepalive and stops delegated turns without stopping unrelated work", async () => {
+  const { app, create, post, add, run, db } = start();
+  run.mockImplementation(
+    async (_req, _emit, signal) =>
+      new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
+  );
+  const a = await create();
+  const b = await create("Member");
+  const c = await create("Other");
+  const group = await add<ChatBot>("bots", { name: "Crew", members: [a.id, b.id] });
+  for (const bot of [group, c]) await post("/" + bot.id + "/messages", { prompt: "hello" });
+  const res = await app.request(run.mock.calls[0][0].mcpUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "bot_message", arguments: { bot: b.name, message: "Help" } },
+    }),
+  });
+  const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+  expect((await reader.read()).value).toContain(": waiting");
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(3));
+  const nested = callTool(app, run.mock.calls[2][0].mcpUrl, { bot: a.name, message: "More help" });
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(4));
+  await post("/" + group.id + "/stop");
+  expect((await reader.read()).value).toContain("Member was stopped");
+  expect((await nested).result.isError).toBe(true);
+  const status = (bot: ChatBot) => db.history(db.currentChat(bot.id)!.id)[0].status;
+  expect([group, b, a, c].map(status)).toEqual(["stopped", "stopped", "stopped", "running"]);
+  await post("/" + c.id + "/stop");
+});
+
+it("offers one-time approvals and rejects pending requests on Stop", async () => {
+  const { app, request, create, post, run } = start();
+  const bot = await create();
+  const decisions: boolean[] = [];
+  run.mockImplementation(async (req) => {
+    decisions.push(await req.approve!("Shell", { command: "pwd" }));
+    decisions.push(await req.approve!("Other", {}));
+  });
+  const snapshot = async () => (await app.request("/api/snapshot?bot=" + bot.id)).json();
+  await post("/" + bot.id + "/messages", { prompt: "hi" });
+  const first = (await snapshot()).approvals[0];
+  expect(first).toMatchObject({ bot: "Atlas", cwd: bot.cwd, title: "Shell", input: { command: "pwd" } });
+  const path = "approvals/" + first.id;
+  expect((await request(path, { allow: "yes" })).status).toBe(400);
+  expect((await request(path, { allow: true })).status).toBe(204);
+  expect((await request(path, { allow: true })).status).toBe(404);
+  expect((await snapshot()).approvals[0].title).toBe("Other");
+  await post("/" + bot.id + "/stop");
+  expect(decisions).toEqual([true, false]);
+  expect(await snapshot()).toMatchObject({
+    approvals: [],
+    running: [],
+    history: [{ status: "stopped" }],
+  });
+});
+
+it("recovers streamed chunks on restart and opens only archived chats in the archive", async () => {
+  const file = join(tempDirectory(), "chat.sqlite");
+  const first = start(file);
+  const bot = await first.create();
+  const chat = first.db.currentChat(bot.id)!;
+  const turn = first.db.start(chat.id, "question");
+  for (const text of ["part", "ial"]) first.db.append(turn.id, [{ type: "text", text }]);
+  first.close();
+  const { app, post, db } = start(file);
+  const path = "/api/archives/" + chat.id;
+  expect((await app.request(path)).status).toBe(404);
+  await post("/" + bot.id + "/new");
+  expect(await (await app.request(path)).json()).toMatchObject([
+    { prompt: "question", status: "stopped", parts: [{ text: "partial" }] },
+  ]);
+  expect(await (await app.request("/api/archives")).json()).toMatchObject([
+    { id: chat.id, deleted: false, count: 1, prompt: "question" },
+  ]);
+  const current = db.currentChat(bot.id)!;
+  await post("/" + bot.id + "/remove");
+  expect(await (await app.request("/api/archives")).json()).toMatchObject([
+    { id: current.id, deleted: true },
+    { id: chat.id, deleted: true },
+  ]);
+});
+
+it("clears an unavailable session without replaying failed prompts or forgetting sessions on transient errors", async () => {
+  const { create, post, db, run } = start();
+  const bot = await create();
+  const chat = db.currentChat(bot.id)!;
+  db.setSession(chat.id, "saved");
+  run
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockRejectedValueOnce(new SessionUnavailable("expired"));
+  for (const expected of ["saved", null]) {
+    await post("/" + bot.id + "/messages", { prompt: "go" });
+    expect(db.currentChat(bot.id)?.sessionId).toBe(expected);
+  }
+  expect(run).toHaveBeenCalledTimes(2);
+  expect(db.history(chat.id)[1].error).toContain("fresh session");
+});
+
+it("continues a live snapshot with just the new text after a large tool call", async () => {
+  const { create, app, run, post } = start();
+  const bot = await create();
+  const stream = await app.request("/api/live");
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  cleanup.push(() => {
+    void reader.cancel();
+  });
+  async function nextDelta() {
+    while (true) {
+      const { value } = await reader.read();
+      const event: LiveUpdate = JSON.parse(value!.slice("data: ".length));
+      if ("event" in event && "delta" in event.event) return event;
+    }
+  }
+  run.mockImplementation(async (_, emit, signal) => {
+    emit({ type: "tool", name: "Write", input: "x".repeat(100_000) });
+    emit({ type: "text", text: "hello" });
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+  });
+  await post("/" + bot.id + "/messages", { prompt: "hi" });
+  const first = await nextDelta();
+  const snapshot: Snapshot = await (await app.request("/api/snapshot?bot=" + bot.id)).json();
+  expect(snapshot.version).toBe(first.version);
+  expect(snapshot.history[0].parts).toHaveLength(2);
+  run.mock.calls[0][1]({ type: "text", text: " world" });
+  const next = await nextDelta();
+  expect(next.version).toBeGreaterThan(snapshot.version);
+  expect(next.event).toEqual({
+    delta: { id: snapshot.history[0].id, parts: [{ type: "text", text: " world" }] },
+  });
+  const updated = applyUpdate(snapshot.history, next.event);
+  expect(updated[0].parts[1]).toEqual({ type: "text", text: "hello world" });
+  expect(snapshot.history[0].parts[1]).toEqual({ type: "text", text: "hello" });
+  await post("/" + bot.id + "/stop");
 });

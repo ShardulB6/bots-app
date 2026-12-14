@@ -1,3 +1,4 @@
+import { streamSSE } from "hono/streaming";
 import type { Context } from "hono";
 import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL } from "./botPrompt.ts";
 import type { botNotes } from "./notes.ts";
@@ -62,7 +63,24 @@ export async function botMcp(
           ) {
             return fail(-32602, "Expected a bot name and a message of up to 120,000 characters.");
           }
-          return result(await send(bot.trim(), message));
+          if (!c.req.header("accept")?.includes("text/event-stream"))
+            return result(await send(bot.trim(), message));
+          // Flush headers immediately, then keep the connection alive during a long delegation.
+          return streamSSE(c, async (stream) => {
+            const ping = () => stream.write(": waiting\n\n");
+            const keepalive = setInterval(() => void ping(), 15_000);
+            stream.onAbort(() => clearInterval(keepalive));
+            try {
+              await ping();
+              const response = await send(bot.trim(), message).then(
+                (value) => ({ content: [{ type: "text", text: JSON.stringify(value) }] }),
+                (error: Error) => ({ isError: true, content: [{ type: "text", text: error.message }] }),
+              );
+              await stream.writeSSE({ data: JSON.stringify({ jsonrpc: "2.0", id, result: response }) });
+            } finally {
+              clearInterval(keepalive);
+            }
+          });
         }
         if (params?.name !== BOT_NOTES_TOOL.name) return fail(-32602, "Unknown tool");
         if (

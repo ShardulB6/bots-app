@@ -22,7 +22,6 @@ export interface Workspace {
   bots: ChatBot[];
   projects: Project[];
   folders: BotFolder[];
-  cwd: string;
   providers: ProviderInfo[];
 }
 
@@ -65,4 +64,52 @@ export interface Turn {
   error?: string;
 }
 
-export type ChatEvent = { history: Turn[] } | { turn: Turn };
+export type ChatEvent = { history: Turn[] } | { turn: Turn } | { delta: { id: number; parts: Part[] } };
+
+export interface Approval {
+  id: string;
+  bot: string;
+  cwd: string;
+  title: string;
+  input: unknown;
+}
+export interface Activity {
+  running: string[];
+  approvals: Approval[];
+}
+export interface ArchiveEntry {
+  botId: string;
+  avatar?: string;
+  id: number;
+  name: string;
+  prompt: string | null;
+  count: number;
+  deleted: boolean;
+}
+
+export function appendPart(parts: Part[], part: Part) {
+  const last = parts.at(-1);
+  if (last?.type === "text" && part.type === "text") last.text += part.text;
+  else parts.push({ ...part });
+}
+
+export function applyUpdate(prev: Turn[], event: ChatEvent): Turn[] {
+  if ("history" in event) return event.history;
+  const last = prev.at(-1);
+  if ("turn" in event)
+    return last?.id === event.turn.id ? [...prev.slice(0, -1), event.turn] : [...prev, event.turn];
+  if (!last || event.delta.id !== last.id) return prev;
+  const parts = last.parts.slice();
+  if (parts.length) parts[parts.length - 1] = { ...parts[parts.length - 1] };
+  for (const part of event.delta.parts) appendPart(parts, part);
+  return [...prev.slice(0, -1), { ...last, parts }];
+}
+
+export type LiveUpdate = { version: number } & (
+  | { activity: Activity }
+  | { botId: string; event: ChatEvent }
+);
+export interface Snapshot extends Activity {
+  version: number;
+  history: Turn[];
+}

@@ -58,6 +58,11 @@ export function ProviderFields({ providers, bot }: { providers: ProviderInfo[]; 
       {status && status.state !== "ready" && (
         <p className="-mt-2 text-sm text-amber-800">{status.detail}</p>
       )}
+      {provider.command && status?.state === "ready" && !status.models.length && (
+        <p className="text-sm text-stone-600">
+          This agent uses its default model unless it offers model selection during a session.
+        </p>
+      )}
       {bot && provider.id !== bot.provider && (
         <p className="text-sm text-stone-600">
           This starts a fresh session for {bot.name} and any groups it leads. Earlier messages stay
@@ -154,7 +159,9 @@ function ProviderRow({
       {status && !ready && <p className="mt-2 text-sm text-stone-600">{status.detail}</p>}
       {ready && status.models.length === 0 && (
         <p className="mt-2 text-sm text-stone-500">
-          No models listed. Use the CLI default or enter a model ID.
+          {provider.command
+            ? "No models listed. This agent may use its default model."
+            : "No models listed. Use the CLI default or enter a model ID."}
         </p>
       )}
       {ready && status.models.length > 0 && (

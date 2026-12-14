@@ -1,16 +1,23 @@
 import { useState, type FormEvent } from "react";
-import { botRemoval, groupMembers, type ChatBot } from "../../shared/chat.ts";
+import { resolveBotProjectId, type BotFolder } from "../../shared/bots.ts";
+import type { Editor } from "../Editor.tsx";
+import { MemberPicker } from "./MemberPicker.tsx";
+import { groupCandidates, botRemoval, groupMembers, type ChatBot } from "../../shared/chat.ts";
 import { api } from "../api.ts";
 import { BotAvatar } from "./BotAvatar.tsx";
 
 export function BotSettings({
   bot,
   bots,
+  folders,
+  edit,
   save,
   cancel,
 }: {
   bot: ChatBot;
   bots: ChatBot[];
+  folders: BotFolder[];
+  edit: (editor: Editor) => void;
   save: (bots: ChatBot[]) => void;
   cancel: () => void;
 }) {
@@ -18,6 +25,10 @@ export function BotSettings({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const group = !!bot.members;
+  const [members, setMembers] = useState(bot.members ?? []);
+  const projectId = resolveBotProjectId(folders, bot);
+  const [dirty, setDirty] = useState(false);
+  const speaker = groupMembers(bots, bot)[0] ?? bot;
   const path = `bots/${bot.id}`;
   const removeLabel = group ? "Delete group" : "Delete bot";
   const { archived, groups } = botRemoval(bots, bot);
@@ -30,10 +41,10 @@ export function BotSettings({
       if (deleting) {
         save(await api<ChatBot[]>(path + "/remove", {}));
       } else {
-        const updated = await api<ChatBot>(
-          path + "/settings",
-          Object.fromEntries(new FormData(e.currentTarget)),
-        );
+        const updated = await api<ChatBot>(path + "/settings", {
+          ...Object.fromEntries(new FormData(e.currentTarget)),
+          members: group ? members : undefined,
+        });
         save(bots.map((b) => (b.id === updated.id ? updated : b)));
       }
     } catch (e) {
@@ -49,7 +60,7 @@ export function BotSettings({
           {deleting ? `Delete ${bot.name}?` : group ? "Group settings" : "Bot settings"}
         </h2>
       </div>
-      <div hidden={deleting}>
+      <div hidden={deleting} onChange={() => setDirty(true)}>
         <label>
           {group ? "Group name" : "Bot name"}
           <input
@@ -71,7 +82,47 @@ export function BotSettings({
             placeholder={group ? "What will this group work on?" : "What should this bot help you with?"}
           />
         </label>
-        <p className="mt-2 text-sm text-stone-500">Changes apply on the next message.</p>
+        {group && (
+          <div className="mt-4">
+            <MemberPicker
+              candidates={groupCandidates(bots, folders, projectId)}
+              members={members}
+              setMembers={(ids) => {
+                setMembers(ids);
+                setDirty(true);
+              }}
+              location={projectId ?? ""}
+            />
+          </div>
+        )}
+        <p className="mt-2 text-sm text-stone-500">
+          {group && members[0] !== bot.members?.[0]
+            ? "Changing the lead starts a fresh session. Earlier messages stay visible."
+            : "Changes apply on the next message."}
+        </p>
+        <fieldset disabled={dirty || saving} className="mt-4 grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            className="button"
+            onClick={() => edit({ kind: "provider", bot: speaker })}
+          >
+            {group ? "Lead provider" : "Provider & model"}
+          </button>
+          <button type="button" className="button" onClick={() => edit({ kind: "move", bot })}>
+            Location
+          </button>
+          <button type="button" className="button" onClick={() => edit({ kind: "notes", bot: speaker })}>
+            {group ? "Lead notes" : "Notes"}
+          </button>
+          {!group && (
+            <button type="button" className="button" onClick={() => edit({ kind: "avatar", bot })}>
+              Avatar
+            </button>
+          )}
+        </fieldset>
+        {dirty && (
+          <p className="mt-2 text-xs text-stone-500">Save changes before opening other settings.</p>
+        )}
       </div>
       {deleting && (
         <div className="space-y-3 text-sm leading-6 wrap-anywhere text-stone-600">
@@ -126,7 +177,7 @@ export function BotSettings({
           className={
             deleting ? "button bg-red-700! text-white enabled:hover:bg-red-800!" : "button primary"
           }
-          disabled={saving}
+          disabled={saving || (!deleting && group && !members.length)}
         >
           {deleting ? removeLabel : "Save changes"}
         </button>

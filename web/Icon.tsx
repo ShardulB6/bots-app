@@ -1,4 +1,5 @@
 const icons = {
+  archive: "M3 4h18v4H3zM5 8v12h14V8M10 12h4",
   settings:
     "M3 7h5m4 0h9M3 17h9m4 0h5M8 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0Zm4 10a2 2 0 1 0 4 0 2 2 0 1 0-4 0Z",
   close: "m6 6 12 12M6 18 18 6",

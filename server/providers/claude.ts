@@ -1,15 +1,43 @@
-import { probe, runJsonLines, type Provider, type ProviderEvent } from "./provider.ts";
+import {
+  SessionUnavailable,
+  type TurnRequest,
+  probe,
+  runJsonLines,
+  type Provider,
+  type ProviderEvent,
+} from "./provider.ts";
 
 // Partial text is repeated in assistant records. Use those records for tools
 // and for replies where Claude didn't send any deltas.
-export function claudeStream(emit: (event: ProviderEvent) => void) {
+export function claudeStream(emit: (event: ProviderEvent) => void, approve?: TurnRequest["approve"]) {
   let streamed = "";
   let hasText = false;
   let complete = false;
   return {
-    line(line: string) {
+    interactive: true,
+    get finished() {
+      return complete;
+    },
+    line(line: string, respond?: (data: object) => void) {
       if (!line.trim()) return;
       const record = JSON.parse(line);
+      if (record.type === "control_request" && respond) {
+        const { request, request_id } = record;
+        if (request.subtype !== "can_use_tool") {
+          respond({
+            type: "control_response",
+            response: { subtype: "error", request_id, error: "Unsupported request" },
+          });
+          return;
+        }
+        void Promise.resolve(approve?.(request.tool_name, request.input)).then((allowed) => {
+          const response = allowed
+            ? { behavior: "allow", updatedInput: request.input }
+            : { behavior: "deny", message: "Permission declined." };
+          respond({ type: "control_response", response: { subtype: "success", request_id, response } });
+        });
+        return;
+      }
       if (record.parent_tool_use_id) return;
       if (record.type === "system" && record.subtype === "init" && record.session_id) {
         emit({ type: "session", id: record.session_id });
@@ -92,13 +120,19 @@ export const claude: Provider = {
         .filter((id: string) => id !== "default") ?? [];
     return { state: "ready", detail: "Signed in", models };
   },
-  async run({ prompt, systemPrompt, mcpUrl, mcpServers, cwd, sessionId, model }, emit, signal) {
+  async run({ prompt, systemPrompt, mcpUrl, mcpServers, cwd, sessionId, model, approve }, emit, signal) {
     const args = [
       "-p",
       "--verbose",
       "--output-format",
       "stream-json",
       "--include-partial-messages",
+      "--permission-mode",
+      "acceptEdits",
+      "--input-format",
+      "stream-json",
+      "--permission-prompt-tool",
+      "stdio",
       "--append-system-prompt",
       systemPrompt,
       // Refresh saved notes even when resuming an existing conversation.
@@ -113,6 +147,22 @@ export const claude: Provider = {
     if (model) args.push("--model", model);
     if (sessionId) args.push("--resume", sessionId);
 
-    await runJsonLines("claude", args, cwd, prompt, signal, claudeStream(emit));
+    const input =
+      JSON.stringify({
+        type: "user",
+        session_id: sessionId ?? "",
+        parent_tool_use_id: null,
+        message: { role: "user", content: prompt },
+      }) + "\n";
+    try {
+      await runJsonLines("claude", args, cwd, input, signal, claudeStream(emit, approve));
+    } catch (error) {
+      if (
+        sessionId &&
+        /no conversation found|session (?:not found|does not exist)/i.test((error as Error).message)
+      )
+        throw new SessionUnavailable("Claude could not reopen the saved conversation.");
+      throw error;
+    }
   },
 };
