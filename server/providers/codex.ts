@@ -105,7 +105,7 @@ export const codex: Provider = {
       models: catalog.filter((m) => m.visibility === "list").map((m) => m.slug),
     };
   },
-  async run({ cwd, prompt, model, sessionId, systemPrompt, mcpUrl, mcpServers }, emit, signal) {
+  async run({ cwd, prompt, model, sessionId, systemPrompt, mcpUrl, mcpServers, approve }, emit, signal) {
     const args = ["exec", "--sandbox", "workspace-write"];
     if (sessionId) args.push("resume");
     args.push(
@@ -117,13 +117,27 @@ export const codex: Provider = {
       `mcp_servers.bots.url=${JSON.stringify(mcpUrl)}`,
       "-c",
       "mcp_servers.bots.tool_timeout_sec=3600",
+      "-c",
+      'mcp_servers.bots.default_tools_approval_mode="approve"',
     );
-    for (const [name, t] of Object.entries(mcpServers ?? {})) {
+    // exec cannot ask mid-turn. Limit the grant to the configured servers for this invocation.
+    const market = Object.entries(mcpServers ?? {});
+    const allowed =
+      market.length &&
+      (await approve?.(
+        "all tools on these Market servers for this turn",
+        market.map(([name]) => name),
+      ));
+    for (const [name, t] of market) {
+      if (!allowed) {
+        args.push("-c", `mcp_servers.${name}={enabled=false,url="http://127.0.0.1"}`);
+        continue;
+      }
       const fields =
         t.type === "http"
           ? `url=${JSON.stringify(t.url)},http_headers=${table(t.headers)}`
           : `command=${JSON.stringify(t.command)},args=${JSON.stringify(t.args)},env=${table(t.env)}`;
-      args.push("-c", `mcp_servers.${name}={${fields}}`);
+      args.push("-c", `mcp_servers.${name}={${fields},default_tools_approval_mode="approve"}`);
     }
     if (model) args.push("--model", model);
     if (sessionId) args.push(sessionId);

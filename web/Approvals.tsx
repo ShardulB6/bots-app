@@ -27,6 +27,7 @@ export function Approvals({ request }: { request: Approval }) {
         <pre className="max-h-44 overflow-auto rounded-lg bg-white/80 p-2 text-xs whitespace-pre-wrap">
           {JSON.stringify(request.input, null, 2)}
         </pre>
+        <p className="mt-2 text-xs text-stone-600">Unanswered requests are denied after five minutes.</p>
         {error && <p role="alert">{error}</p>}
         <div className="mt-2 flex justify-end gap-2">
           <button className="button" disabled={saving} onClick={() => answer(false)}>

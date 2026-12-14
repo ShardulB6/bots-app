@@ -234,6 +234,9 @@ export function openDb(filename: string) {
         bot.id,
       );
     }),
+    hasTurns(id: number) {
+      return !!db.prepare("SELECT 1 FROM turns WHERE chatId=? LIMIT 1").get(id);
+    },
     isArchived(id: number) {
       return !!db
         .prepare(
@@ -250,7 +253,8 @@ export function openDb(filename: string) {
           (SELECT prompt FROM turns WHERE chatId=c.id ORDER BY id LIMIT 1) AS prompt,
           (SELECT count(*) FROM turns WHERE chatId=c.id) AS count
         FROM chats c JOIN bots b ON b.id=c.botId
-        WHERE b.archived=1 OR c.id < (SELECT max(id) FROM chats WHERE botId=b.id)
+        WHERE (b.archived=1 OR c.id < (SELECT max(id) FROM chats WHERE botId=b.id))
+          AND EXISTS (SELECT 1 FROM turns WHERE chatId=c.id)
         ORDER BY c.id DESC`,
         )
         .all()

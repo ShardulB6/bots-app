@@ -92,19 +92,21 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
     const update = emit && streamUpdates(emit);
     const connection = client({ name: "bots" })
       .onRequest("session/request_permission", async ({ params }) => {
-        const once = params.options.find((o) => o.kind === "allow_once");
-        if (
-          once &&
+        const allow = params.options.find((o) => o.kind === "allow_once");
+        const reject = params.options.find((o) => o.kind === "reject_once");
+        const approved =
+          allow &&
           turn?.approve &&
           params.sessionId === active &&
+          !signal?.aborted &&
           (await turn.approve(
             params.toolCall.title ?? "Agent tool",
             params.toolCall.rawInput ?? params.toolCall.locations,
-          ))
-        ) {
-          return { outcome: { outcome: "selected" as const, optionId: once.optionId } };
-        }
-        return { outcome: { outcome: "cancelled" as const } };
+          ));
+        const choice = approved ? allow : reject;
+        // Never substitute a permanent decision if a one-time choice is unavailable.
+        if (signal?.aborted || !choice) return { outcome: { outcome: "cancelled" as const } };
+        return { outcome: { outcome: "selected" as const, optionId: choice.optionId } };
       })
       .onNotification("session/update", ({ params }) => {
         // session/load may replay the entire chat before returning.
@@ -121,6 +123,7 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
       if (!child.killed) terminate(child);
     };
     let timedOut = false;
+    let resuming = false;
     const timer = setTimeout(
       () => {
         timedOut = true;
@@ -163,12 +166,14 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
       };
       const existing = turn?.sessionId ?? "";
       const resume = existing && (sessions?.resume || caps?.loadSession);
+      resuming = !!resume;
       const result = resume
         ? await connection.agent.request(sessions?.resume ? "session/resume" : "session/load", {
             ...params,
             sessionId: existing,
           })
         : await connection.agent.request("session/new", params);
+      resuming = false;
       const { models, configId } = modelMenu(result);
       if (turn) {
         const sessionId = "sessionId" in result ? result.sessionId : existing;
@@ -176,6 +181,10 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
           throw new Error("The agent did not return a session ID.");
         emit?.({ type: "session", id: sessionId });
         if (turn.model && models.length) {
+          if (!models.includes(turn.model))
+            throw new Error(
+              `${info.name} does not offer model “${turn.model}”. Choose an available model in settings or clear it to use the default.`,
+            );
           if (configId)
             await connection.agent.request("session/set_config_option", {
               sessionId,
@@ -208,7 +217,7 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
         throw new Error(
           `${info.name} timed out while preparing the session. Check the agent and its MCP servers.`,
         );
-      if (!active && turn?.sessionId && error instanceof RequestError && error.code === -32002)
+      if (resuming && error instanceof RequestError && error.code === -32002)
         throw new SessionUnavailable("The agent could not reopen the saved session.");
       if (error instanceof RequestError && error.code === -32000) {
         if (!turn) return signedOut;

@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { resolveBotProjectId, resolveSpeakingBot, type Bot } from "../shared/bots.ts";
@@ -44,6 +44,7 @@ export function createApp(
   const app = new Hono();
   const providers = () => [...builtins, ...db.agents().map(acp)];
   const updates = new EventEmitter();
+  let version = 0;
   const running = new Map<
     string,
     { controller: AbortController; token: string; bot: ChatBot; speaker: Bot }
@@ -88,6 +89,12 @@ export function createApp(
       return c.json({ error: "Expected JSON." }, 415);
     }
     await next();
+    const workspaceWrite =
+      /^\/api\/(projects|folders|providers)(\/|$)/.test(url.pathname) ||
+      /^\/api\/bots(\/[^/]+\/(settings|remove|location|provider|avatar))?$/.test(url.pathname);
+    if (c.req.method === "POST" && c.res.ok && workspaceWrite) {
+      updates.emit("live", { version: ++version, workspaceChanged: true });
+    }
   });
 
   app.get("/api/bots", (c) =>
@@ -245,7 +252,7 @@ export function createApp(
     if ((projectId || folderId) && !project) return { error: "Project or folder not found." };
     const path = field(body.cwd) || fallback;
     const cwd = project?.cwd ?? (path ? directory(path) : "");
-    if (cwd && !isDirectory(cwd)) return { error: "Choose an existing working folder." };
+    if (!cwd || !isDirectory(cwd)) return { error: "Choose an existing working folder." };
     return { projectId, folderId, cwd };
   }
 
@@ -261,7 +268,11 @@ export function createApp(
       return c.json({ error: "A bot or group already uses that name." }, 409);
     const role = body.role.trim();
     const updated = { ...bot, name, role };
-    if (bot.members && body.members !== undefined) {
+    if (
+      bot.members &&
+      body.members !== undefined &&
+      JSON.stringify(bot.members) !== JSON.stringify(body.members)
+    ) {
       const { members } = body;
       const folders = db.folders();
       const candidates = groupCandidates(bots, folders, resolveBotProjectId(folders, bot));
@@ -272,7 +283,7 @@ export function createApp(
         !members.every((id) => candidates.some((b) => b.id === id))
       )
         return c.json({ error: "Choose distinct members in this group’s project." }, 400);
-      if (running.has(bot.id) && JSON.stringify(bot.members) !== JSON.stringify(members))
+      if (running.has(bot.id))
         return c.json({ error: "Stop this group’s reply before changing members." }, 409);
       const lead = candidates.find((b) => b.id === members[0])!;
       Object.assign(updated, { members, provider: lead.provider, model: lead.model });
@@ -386,10 +397,6 @@ export function createApp(
     if (avatar && !BOT_SPRITES.some((s) => s.name === avatar))
       return c.json({ error: "Choose an avatar." }, 400);
     const id = crypto.randomUUID();
-    if (!place.cwd) {
-      place.cwd = resolve(dirname(notesDir), "workspaces", id);
-      mkdirSync(place.cwd, { recursive: true });
-    }
     const bot: ChatBot = {
       avatar,
       id,
@@ -432,31 +439,36 @@ export function createApp(
     const active = [...running.values()].find((turn) => turn.token === c.req.param("token"));
     if (!active || active.controller.signal.aborted) return c.notFound();
     const { bot, speaker } = active;
-    return botMcp(c, message, speaker.name, botNotes(notesDir, speaker.id), async (name, prompt) => {
-      const bots = db.bots();
-      const matches = bots.filter((candidate) => candidate.name.toLowerCase() === name.toLowerCase());
-      const members = matches.filter((candidate) => bot.members?.includes(candidate.id));
-      const targets = members.length ? members : matches;
-      if (!targets.length) throw new Error(`No bot or group chat is named “${name}”.`);
-      if (targets.length > 1) throw new Error(`More than one bot or group chat is named “${name}”.`);
-      const target = targets[0];
-      if (target.id === bot.id || target.id === speaker.id)
-        throw new Error("You cannot message yourself.");
-      active.controller.signal.throwIfAborted();
-      const started = startReply(bots, target, prompt, bot.name, active.controller.signal);
-      if ("error" in started) throw new Error(started.error);
-      const turn = await started.done;
-      if (turn.status === "stopped") throw new Error(`${target.name} was stopped.`);
-      if (turn.status === "error") throw new Error(turn.error);
-      const text = turn.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
-      return { bot: target.name, reply: text };
-    });
+    return botMcp(
+      c,
+      message,
+      speaker.name,
+      botNotes(notesDir, speaker.id),
+      async (name, prompt, callSignal) => {
+        const bots = db.bots();
+        const matches = bots.filter((candidate) => candidate.name.toLowerCase() === name.toLowerCase());
+        const members = matches.filter((candidate) => bot.members?.includes(candidate.id));
+        const targets = members.length ? members : matches;
+        if (!targets.length) throw new Error(`No bot or group chat is named “${name}”.`);
+        if (targets.length > 1) throw new Error(`More than one bot or group chat is named “${name}”.`);
+        const target = targets[0];
+        if (target.id === bot.id || target.id === speaker.id)
+          throw new Error("You cannot message yourself.");
+        const signal = AbortSignal.any([active.controller.signal, callSignal]);
+        signal.throwIfAborted();
+        const started = startReply(bots, target, prompt, bot.name, signal);
+        if ("error" in started) throw new Error(started.error);
+        const turn = await started.done;
+        if (turn.status === "stopped") throw new Error(`${target.name} was stopped.`);
+        if (turn.status === "error") throw new Error(turn.error);
+        const text = turn.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+        return { bot: target.name, reply: text };
+      },
+    );
   });
 
   // Browser windows share a single stream. Snapshots and deltas use the same revision.
-  let version = 0;
   function publish(botId: string, event: ChatEvent) {
-    updates.emit(botId, event);
     updates.emit("live", { version: ++version, botId, event });
   }
   updates.on("activity", () => updates.emit("live", { version: ++version, activity: activity() }));
@@ -480,27 +492,12 @@ export function createApp(
     }),
   );
 
-  app.get("/api/bots/:id/events", (c) => {
+  app.post("/api/bots/:id/new", (c) => {
     const id = c.req.param("id");
     const chat = db.currentChat(id);
     if (!chat) return c.json({ error: "Bot not found." }, 404);
-    return streamSSE(c, async (stream) => {
-      const send = (event: ChatEvent) => stream.writeSSE({ data: JSON.stringify(event) });
-      await new Promise<void>((resolve) => {
-        updates.on(id, send);
-        stream.onAbort(() => {
-          updates.off(id, send);
-          resolve();
-        });
-        void send({ history: db.history(chat.id) });
-      });
-    });
-  });
-
-  app.post("/api/bots/:id/new", (c) => {
-    const id = c.req.param("id");
-    if (!db.currentChat(id)) return c.json({ error: "Bot not found." }, 404);
     if (running.has(id)) return c.json({ error: "Stop the current reply first." }, 409);
+    if (!db.hasTurns(chat.id)) return c.body(null, 204);
     db.newChat(id);
     publish(id, { history: [] });
     return c.body(null, 204);

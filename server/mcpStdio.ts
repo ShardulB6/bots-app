@@ -2,6 +2,10 @@
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 
+const lifetime = new AbortController();
+// stdin can close while initialization is still waiting for the HTTP peer.
+process.stdin.once("end", () => lifetime.abort());
+process.stdin.once("close", () => lifetime.abort());
 const url = new URL(process.argv[2]);
 if (!["http:", "https:"].includes(url.protocol)) throw new Error("Invalid MCP URL.");
 const headers = new Headers(JSON.parse(process.env.BOTS_MCP_HEADERS || "{}"));
@@ -18,7 +22,13 @@ function relay(data: string) {
 
 async function forward(line: string, request: { id?: number | string }) {
   try {
-    const response = await fetch(url, { method: "POST", headers, body: line, redirect: "error" });
+    const response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: line,
+      redirect: "error",
+      signal: lifetime.signal,
+    });
     if (!response.ok) {
       await response.body?.cancel();
       throw new Error(`MCP request failed (${response.status}).`);
@@ -44,7 +54,7 @@ async function forward(line: string, request: { id?: number | string }) {
       if (request.id !== undefined) throw new Error("MCP stream ended without a reply.");
     } else relay(await response.text());
   } catch (error) {
-    if (request.id !== undefined)
+    if (!lifetime.signal.aborted && request.id !== undefined)
       console.log(
         JSON.stringify({
           jsonrpc: "2.0",
@@ -56,6 +66,7 @@ async function forward(line: string, request: { id?: number | string }) {
 }
 
 for await (const line of createInterface({ input: process.stdin })) {
+  if (lifetime.signal.aborted) break;
   if (!line.trim()) continue;
   let request;
   try {

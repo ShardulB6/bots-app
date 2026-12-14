@@ -58,20 +58,30 @@ function start(filename = ":memory:") {
     return (await res.json()) as T;
   }
   async function create(name = "Atlas") {
-    const res = await post("", { name, role: "reviewer", model: "test" });
+    const res = await post("", { name, cwd: tempDirectory(), role: "reviewer", model: "test" });
     expect(res.status).toBe(201);
     return (await res.json()) as ChatBot;
   }
   async function subscribe(id: string) {
-    const res = await app.request(`/api/bots/${id}/events`);
+    const res = await app.request("/api/live");
     expect(res.headers.get("Content-Type")).toBe("text/event-stream");
     const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
     cleanup.push(() => {
       void reader.cancel();
     });
-    return async () => {
-      const { value } = await reader.read();
-      return JSON.parse(value!.slice("data: ".length)) as ChatEvent;
+    const snapshot: Snapshot = await (await app.request("/api/snapshot?bot=" + id)).json();
+    let initial = true;
+    return async (): Promise<ChatEvent> => {
+      if (initial) {
+        initial = false;
+        return { history: snapshot.history };
+      }
+      for (;;) {
+        const { value } = await reader.read();
+        const update: LiveUpdate = JSON.parse(value!.slice("data: ".length));
+        if ("botId" in update && update.botId === id && update.version > snapshot.version)
+          return update.event;
+      }
     };
   }
   return { app, db, run, other, create, post, request, add, subscribe, close, notesDir };
@@ -452,7 +462,7 @@ it("restores the selected lead, keeps a separate group session, and delegates in
 
 it("messages a group by name, shares the lead's notes, and reports cycles and stopped turns", async () => {
   const { app, add, create, run, post } = start();
-  const caller = await add<ChatBot>("bots", { name: "Bridge" });
+  const caller = await add<ChatBot>("bots", { cwd: tempDirectory(), name: "Bridge" });
   const lead = await create();
   const group = await add<ChatBot>("bots", { name: "Crew", members: [lead.id, caller.id] });
   await post(`/${caller.id}/messages`, { prompt: "Wait for the team's report" });
@@ -492,7 +502,7 @@ it("rejects empty, duplicate, unknown, nested, and other-project group members",
 
 it("rejects bad tool arguments, self-messages and ambiguous targets without spawning another turn", async () => {
   const { app, db, create, add, run, post } = start();
-  const bot = await add<ChatBot>("bots", { name: "Sender" });
+  const bot = await add<ChatBot>("bots", { cwd: tempDirectory(), name: "Sender" });
   const legacy = await create();
   db.createBot({ ...legacy, id: crypto.randomUUID(), name: "aTLAS" });
   await post(`/${bot.id}/messages`, { prompt: "Send" });
@@ -515,10 +525,16 @@ it("persists ACP commands, rejects invalid providers and protects agents in use"
   const file = join(tempDirectory(), "chat.db");
   const first = start(file);
   expect((await first.request("providers", { name: "Bad", command: [] })).status).toBe(400);
-  expect((await first.post("", { name: "Mistake", provider: "missing" })).status).toBe(400);
+  expect(
+    (await first.post("", { name: "Mistake", cwd: tempDirectory(), provider: "missing" })).status,
+  ).toBe(400);
   const command = [join(tempDirectory(), "absent"), "a b"];
   const agent = await first.add<{ id: string }>("providers", { name: "Local", command });
-  const bot = await first.add<ChatBot>("bots", { name: "Bot", provider: agent.id });
+  const bot = await first.add<ChatBot>("bots", {
+    cwd: tempDirectory(),
+    name: "Bot",
+    provider: agent.id,
+  });
   first.close();
   const { app, request, post } = start(file);
   const workspace = (await (await app.request("/api/bots")).json()) as Workspace;
@@ -559,7 +575,7 @@ it("switches a lead and its groups together without passing old session IDs to a
 it("saves avatar changes and the automatic choice across restarts", async () => {
   const file = join(tempDirectory(), "bots.db");
   const first = start(file);
-  const bot = await first.add<ChatBot>("bots", { name: "Scout", avatar: "Glim" });
+  const bot = await first.add<ChatBot>("bots", { cwd: tempDirectory(), name: "Scout", avatar: "Glim" });
   const path = `/${bot.id}/avatar`;
   expect(first.db.bots()[0].avatar).toBe("Glim");
   expect((await first.post(path, { avatar: "unknown" })).status).toBe(400);
@@ -699,11 +715,11 @@ it("archives current and earlier chats on deletion and keeps them out of active 
   expect(db.currentChat(bot.id)).toBeUndefined();
   expect(db.history(earlier.id)[0].prompt).toBe("Earlier");
   expect(db.history(latest.id)[0]).toMatchObject({ prompt: "Latest", parts: [{ text: "Reply" }] });
-  for (const suffix of ["/notes", "/events"])
-    expect((await app.request("/api/bots" + path + suffix)).status).toBe(404);
+  expect((await app.request("/api/bots" + path + "/notes")).status).toBe(404);
+  expect((await app.request("/api/snapshot?bot=" + bot.id)).status).toBe(404);
   for (const suffix of ["/new", "/remove", "/messages", "/settings"])
     expect((await post(path + suffix, { prompt: "Hello", name: "Bad", role: "" })).status).toBe(404);
-  const again = await post("", { name: "Atlas" });
+  const again = await post("", { name: "Atlas", cwd: tempDirectory() });
   const created = (await again.json()) as ChatBot;
   expect(created.id).not.toBe(bot.id);
   expect(db.history(db.currentChat(created.id)!.id)).toEqual([]);
@@ -712,7 +728,12 @@ it("archives current and earlier chats on deletion and keeps them out of active 
 it("promotes a remaining lead, archives empty groups and narrows Market access", async () => {
   const { db, create, post, request, add, other } = start();
   const lead = await create();
-  const scout = await add<ChatBot>("bots", { name: "Scout", provider: "other", model: "small" });
+  const scout = await add<ChatBot>("bots", {
+    cwd: tempDirectory(),
+    name: "Scout",
+    provider: "other",
+    model: "small",
+  });
   const crew = await add<ChatBot>("bots", { name: "Crew", members: [lead.id, scout.id] });
   const solo = await add<ChatBot>("bots", { name: "Solo", members: [lead.id] });
   const team = await add<ChatBot>("bots", { name: "Team", members: [scout.id, lead.id] });
@@ -766,19 +787,28 @@ it("refuses deletion while a bot or affected group is replying", async () => {
   expect((await post("/" + bot.id + "/remove")).status).toBe(200);
 });
 
-it("gives new unfiled bots distinct workspaces and enforces active bot and group names", async () => {
-  const { create, post, add, notesDir } = start();
+it("requires a working folder for unfiled bots", async () => {
+  const { post, db } = start();
+  for (const cwd of [undefined, "", "  ", 123, "./package.json"]) {
+    const result = await post("", { name: "Alone", cwd });
+    expect(result.status).toBe(400);
+    expect(await result.json()).toMatchObject({ error: "Choose an existing working folder." });
+  }
+  expect(db.bots()).toEqual([]);
+  const cwd = tempDirectory();
+  expect(await (await post("", { name: "Alone", cwd })).json()).toMatchObject({ cwd });
+  expect(readdirSync(cwd)).toEqual([]);
+});
+it("enforces active bot and group names", async () => {
+  const { create, post, add } = start();
   const atlas = await create();
   const other = await create("Other");
-  expect(atlas.cwd).toBe(join(dirname(notesDir), "workspaces", atlas.id));
-  expect(readdirSync(atlas.cwd)).toEqual([]);
-  expect(other.cwd).not.toBe(atlas.cwd);
   expect((await post("", { name: " atlas " })).status).toBe(409);
   const group = await add<ChatBot>("bots", { name: "Crew", members: [atlas.id] });
   expect((await post("/" + atlas.id + "/settings", { name: "ATLAS", role: "" })).status).toBe(200);
   expect((await post("/" + other.id + "/settings", { name: "crew", role: "" })).status).toBe(409);
   await post("/" + group.id + "/remove");
-  expect((await post("", { name: "crew" })).status).toBe(201);
+  expect((await post("", { name: "crew", cwd: tempDirectory() })).status).toBe(201);
 });
 
 it("keeps members in their project and resets context only when the lead or directory changes", async () => {
@@ -886,9 +916,11 @@ it("recovers streamed chunks on restart and opens only archived chats in the arc
     { id: chat.id, deleted: false, count: 1, prompt: "question" },
   ]);
   const current = db.currentChat(bot.id)!;
+  await post("/" + bot.id + "/new");
+  expect(db.currentChat(bot.id)).toEqual(current);
+  db.newChat(bot.id); // Older versions could create empty archives.
   await post("/" + bot.id + "/remove");
   expect(await (await app.request("/api/archives")).json()).toMatchObject([
-    { id: current.id, deleted: true },
     { id: chat.id, deleted: true },
   ]);
 });
@@ -946,4 +978,49 @@ it("continues a live snapshot with just the new text after a large tool call", a
   expect(updated[0].parts[1]).toEqual({ type: "text", text: "hello world" });
   expect(snapshot.history[0].parts[1]).toEqual({ type: "text", text: "hello" });
   await post("/" + bot.id + "/stop");
+});
+
+it("cancels just the delegated turn when a tool stream disconnects, then accepts a retry", async () => {
+  const { create, run, app, post, db } = start();
+  run.mockImplementation(
+    async (_req, _emit, signal) =>
+      new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
+  );
+  const a = await create(),
+    b = await create("Member");
+  await post("/" + a.id + "/messages", { prompt: "delegate" });
+  const call = () =>
+    app.request(run.mock.calls[0][0].mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({
+        id: 1,
+        jsonrpc: "2.0",
+        method: "tools/call",
+        params: { name: "bot_message", arguments: { bot: b.name, message: "work" } },
+      }),
+    });
+  for (let i = 0; i < 2; i++) {
+    const reader = (await call()).body!.getReader();
+    await reader.read();
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(i + 2));
+    await reader.cancel();
+    await vi.waitFor(() => expect(db.history(db.currentChat(b.id)!.id)[i].status).toBe("stopped"));
+    expect(db.history(db.currentChat(a.id)!.id)[0].status).toBe("running");
+  }
+  await post("/" + a.id + "/stop");
+});
+
+it("allows renaming and repairing an existing cross-project group", async () => {
+  const { create, post, db, add } = start();
+  const a = await create(),
+    b = await create("Member");
+  const group = await add<ChatBot>("bots", { name: "Crew", members: [a.id, b.id] });
+  const project = await add<Project>("projects", { cwd: tempDirectory() });
+  db.moveBot({ ...b, projectId: project.id, cwd: project.cwd }, b.cwd);
+  const change = (members: string[]) =>
+    post("/" + group.id + "/settings", { name: "Renamed", role: "", members });
+  expect((await change([a.id, b.id])).status).toBe(200);
+  expect((await change([b.id, a.id])).status).toBe(400);
+  expect((await change([a.id])).status).toBe(200);
 });

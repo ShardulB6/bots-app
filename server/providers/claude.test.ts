@@ -147,3 +147,22 @@ it.each([true, false])("returns a one-time Claude Market tool decision (%s)", as
     },
   });
 });
+
+it("directs Claude questions to chat without treating a permission click as an answer", async () => {
+  const approve = vi.fn();
+  const respond = vi.fn();
+  claudeStream(() => {}, approve).line(
+    JSON.stringify({
+      type: "control_request",
+      request_id: "q",
+      request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", input: { questions: [] } },
+    }),
+    respond,
+  );
+  await Promise.resolve();
+  expect(approve).not.toHaveBeenCalled();
+  expect(respond.mock.calls[0][0].response.response).toMatchObject({
+    behavior: "deny",
+    message: expect.stringContaining("chat"),
+  });
+});

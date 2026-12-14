@@ -27,6 +27,8 @@ export function BotSettings({
   const group = !!bot.members;
   const [members, setMembers] = useState(bot.members ?? []);
   const projectId = resolveBotProjectId(folders, bot);
+  const candidates = groupCandidates(bots, folders, projectId);
+  const stray = groupMembers(bots, bot).filter((b) => members.includes(b.id) && !candidates.includes(b));
   const [dirty, setDirty] = useState(false);
   const speaker = groupMembers(bots, bot)[0] ?? bot;
   const path = `bots/${bot.id}`;
@@ -84,8 +86,21 @@ export function BotSettings({
         </label>
         {group && (
           <div className="mt-4">
+            {stray.map((member) => (
+              <button
+                type="button"
+                key={member.id}
+                className="button mb-2"
+                onClick={() => {
+                  setMembers(members.filter((id) => id !== member.id));
+                  setDirty(true);
+                }}
+              >
+                Remove {member.name} (outside this project)
+              </button>
+            ))}
             <MemberPicker
-              candidates={groupCandidates(bots, folders, projectId)}
+              candidates={candidates}
               members={members}
               setMembers={(ids) => {
                 setMembers(ids);

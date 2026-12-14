@@ -16,7 +16,7 @@ export async function botMcp(
   message: McpRequest | null,
   name: string,
   notes: ReturnType<typeof botNotes>,
-  send: (bot: string, message: string) => Promise<{ bot: string; reply: string }>,
+  send: (bot: string, message: string, signal: AbortSignal) => Promise<{ bot: string; reply: string }>,
 ) {
   if (message?.jsonrpc !== "2.0" || typeof message.method !== "string") {
     return c.json(
@@ -64,15 +64,23 @@ export async function botMcp(
             return fail(-32602, "Expected a bot name and a message of up to 120,000 characters.");
           }
           if (!c.req.header("accept")?.includes("text/event-stream"))
-            return result(await send(bot.trim(), message));
+            return result(await send(bot.trim(), message, c.req.raw.signal));
           // Flush headers immediately, then keep the connection alive during a long delegation.
           return streamSSE(c, async (stream) => {
             const ping = () => stream.write(": waiting\n\n");
             const keepalive = setInterval(() => void ping(), 15_000);
-            stream.onAbort(() => clearInterval(keepalive));
+            const call = new AbortController();
+            stream.onAbort(() => {
+              clearInterval(keepalive);
+              call.abort();
+            });
             try {
               await ping();
-              const response = await send(bot.trim(), message).then(
+              const response = await send(
+                bot.trim(),
+                message,
+                AbortSignal.any([call.signal, c.req.raw.signal]),
+              ).then(
                 (value) => ({ content: [{ type: "text", text: JSON.stringify(value) }] }),
                 (error: Error) => ({ isError: true, content: [{ type: "text", text: error.message }] }),
               );

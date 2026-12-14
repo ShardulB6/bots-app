@@ -391,7 +391,7 @@ function App() {
   const [tabs, setTabs] = useState<Tabs>({ ids: [], active: null });
   const [market, setMarket] = useState(false);
   const [archive, setArchive] = useState(false);
-  const { running, history, online, approvals } = useLive(tabs.active ?? undefined);
+  const { running, history, online, approvals, workspaceRevision } = useLive(tabs.active ?? undefined);
   const [drafts] = useState(() => new Map<string, string>());
   const [menu, setMenu] = useState(false);
   const [editor, setEditor] = useState<Editor>();
@@ -401,16 +401,41 @@ function App() {
   const [collapsed, setCollapsed] = useState<string[]>(() =>
     JSON.parse(localStorage.getItem("collapsed") ?? "[]"),
   );
+  const initialized = useRef(false);
   useEffect(() => {
-    api<Workspace>("bots")
-      .then((workspace) => {
-        setTabs(
-          restoreTabs(sessionStorage.getItem("tabs"), workspace.bots, localStorage.getItem("bot")),
-        );
+    let active = true;
+    let retry: ReturnType<typeof setTimeout>;
+    async function reload() {
+      try {
+        const workspace = await api<Workspace>("bots");
+        if (!active) return;
+        if (!initialized.current) {
+          setTabs(
+            restoreTabs(sessionStorage.getItem("tabs"), workspace.bots, localStorage.getItem("bot")),
+          );
+          initialized.current = true;
+        } else {
+          const ids = new Set(workspace.bots.map((b) => b.id));
+          setTabs((prev) =>
+            prev.ids.reduce((tabs, id) => (ids.has(id) ? tabs : closeTab(tabs, id)), prev),
+          );
+          for (const id of drafts.keys()) if (!ids.has(id)) drafts.delete(id);
+          setEditor((prev) => (prev && "bot" in prev && !ids.has(prev.bot.id) ? undefined : prev));
+        }
+        setError("");
         setData(workspace);
-      })
-      .catch((e) => setError(e.message));
-  }, []);
+      } catch (e) {
+        if (!active) return;
+        if (!initialized.current) setError((e as Error).message);
+        retry = setTimeout(reload, 3000);
+      }
+    }
+    void reload();
+    return () => {
+      active = false;
+      clearTimeout(retry);
+    };
+  }, [workspaceRevision, drafts]);
   useEffect(() => {
     localStorage.setItem("collapsed", JSON.stringify(collapsed));
   }, [collapsed]);

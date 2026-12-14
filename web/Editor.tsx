@@ -66,8 +66,9 @@ function Location({
           </div>
           <input
             name="cwd"
-            placeholder="New folder for this bot"
-            required={!!cwd}
+            placeholder="~/work/my-project"
+            required
+            pattern=".*\S.*"
             defaultValue={project?.cwd ?? cwd}
             key={project?.id ?? "unfiled"}
             readOnly={!!project}
@@ -168,11 +169,9 @@ export function BotForm({
           cwd={lead?.cwd ?? ""}
         />
         <p className="-mt-2 text-xs text-stone-500">
-          Bots can edit files and run commands here.{" "}
-          {!location &&
-            (group
-              ? "Unfiled groups default to the lead’s working folder."
-              : "Leave this blank to create a separate workspace.")}
+          {!location && !group && "Choose an existing folder. "}Bots can edit files and run commands
+          here.
+          {!location && group && " Unfiled groups default to the lead’s working folder."}
         </p>
         {group ? (
           <MemberPicker

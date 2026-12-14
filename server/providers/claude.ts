@@ -30,12 +30,24 @@ export function claudeStream(emit: (event: ProviderEvent) => void, approve?: Tur
           });
           return;
         }
-        void Promise.resolve(approve?.(request.tool_name, request.input)).then((allowed) => {
-          const response = allowed
-            ? { behavior: "allow", updatedInput: request.input }
-            : { behavior: "deny", message: "Permission declined." };
-          respond({ type: "control_response", response: { subtype: "success", request_id, response } });
-        });
+        // A permission click cannot supply answers to a questionnaire.
+        const question = request.tool_name === "AskUserQuestion";
+        void Promise.resolve(!question && approve?.(request.tool_name, request.input)).then(
+          (allowed) => {
+            const response = allowed
+              ? { behavior: "allow", updatedInput: request.input }
+              : {
+                  behavior: "deny",
+                  message: question
+                    ? "Ask the user directly in chat and wait for their next message."
+                    : "Permission declined.",
+                };
+            respond({
+              type: "control_response",
+              response: { subtype: "success", request_id, response },
+            });
+          },
+        );
         return;
       }
       if (record.parent_tool_use_id) return;

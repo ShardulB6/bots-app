@@ -106,6 +106,7 @@ export function applyUpdate(prev: Turn[], event: ChatEvent): Turn[] {
 }
 
 export type LiveUpdate = { version: number } & (
+  | { workspaceChanged: true }
   | { activity: Activity }
   | { botId: string; event: ChatEvent }
 );

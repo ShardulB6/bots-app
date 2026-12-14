@@ -17,9 +17,11 @@ it.each([null, "saved"])(
     });
     spawn.mockReturnValueOnce(child);
     const { signal } = new AbortController();
+    const approve = vi.fn(async () => true);
     const run = codex.run(
       {
         cwd: "/project",
+        approve,
         model: "local",
         sessionId,
         systemPrompt: 'Role\n"Notes"',
@@ -33,6 +35,8 @@ it.each([null, "saved"])(
       () => {},
       signal,
     );
+    await Promise.resolve();
+    expect(approve).toHaveBeenCalledWith(expect.stringContaining("this turn"), ["docs", "local"]);
     expect(spawn).toHaveBeenLastCalledWith(
       "codex",
       [
@@ -49,9 +53,11 @@ it.each([null, "saved"])(
         "-c",
         "mcp_servers.bots.tool_timeout_sec=3600",
         "-c",
-        'mcp_servers.docs={url="http://localhost:4313/mcp",http_headers={"X-Test"="hi"}}',
+        'mcp_servers.bots.default_tools_approval_mode="approve"',
         "-c",
-        'mcp_servers.local={command="node",args=["a b"],env={"MODE"="test"}}',
+        'mcp_servers.docs={url="http://localhost:4313/mcp",http_headers={"X-Test"="hi"},default_tools_approval_mode="approve"}',
+        "-c",
+        'mcp_servers.local={command="node",args=["a b"],env={"MODE"="test"},default_tools_approval_mode="approve"}',
         "--model",
         "local",
         ...(sessionId ? [sessionId] : []),
@@ -142,4 +148,36 @@ it("separates successive Codex messages while joining updates to the same messag
     );
   }
   expect(text).toBe("Hi!\n\nNext.");
+});
+
+it("disables declined Market servers without passing credentials or losing the built-in tools", async () => {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+  });
+  spawn.mockReturnValueOnce(child);
+  const run = codex.run(
+    {
+      cwd: "/project",
+      systemPrompt: "test",
+      sessionId: null,
+      prompt: "test",
+      mcpUrl: "http://127.0.0.1:4321/api/mcp/turn",
+      mcpServers: {
+        docs: { type: "http", url: "https://example.org", headers: { Authorization: "private" } },
+      },
+      approve: async () => false,
+    },
+    () => {},
+    new AbortController().signal,
+  );
+  await Promise.resolve();
+  const args = spawn.mock.lastCall![1] as string[];
+  expect(args).toContain('mcp_servers.bots.default_tools_approval_mode="approve"');
+  expect(args.find((a) => a.startsWith("mcp_servers.docs="))).toContain("enabled=false");
+  expect(args.join(" ")).not.toMatch(/private|example.org/);
+  child.stdout.write('{"type":"turn.completed"}\n');
+  child.emit("close", 0);
+  await run;
 });

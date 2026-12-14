@@ -34,7 +34,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({
         protocolVersion: 1,
         agentCapabilities: {
-          loadSession: mode === "load",
+          loadSession: mode === "load" || mode === "missing",
           auth: mode === "options" ? { status: {} } : {},
           sessionCapabilities:
             mode === "resume"
@@ -64,6 +64,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "session/load":
     case "session/resume":
+      if (mode === "missing") {
+        send({
+          id,
+          error: { code: -32002, message: "Resource not found", data: { sessionId: params.sessionId } },
+        });
+        break;
+      }
       chunk("old");
       reply(menu);
       break;
@@ -85,6 +92,7 @@ for await (const line of createInterface({ input: process.stdin })) {
             options: [
               { optionId: "always", kind: "allow_always", name: "Always" },
               { optionId: "once", kind: "allow_once", name: "Once" },
+              { optionId: "deny", kind: "reject_once", name: "Deny" },
             ],
           },
         });

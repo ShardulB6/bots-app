@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { acp } from "./acp.ts";
-import type { ProviderEvent } from "./provider.ts";
+import { SessionUnavailable, type ProviderEvent } from "./provider.ts";
 
 let dir: string;
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
@@ -162,8 +162,24 @@ it.each([true, false])(
       "session/prompt",
       undefined,
     ]);
-    expect(calls().at(-1).result.outcome).toEqual(
-      allow ? { outcome: "selected", optionId: "once" } : { outcome: "cancelled" },
-    );
+    expect(calls().at(-1).result.outcome).toEqual({
+      outcome: "selected",
+      optionId: allow ? "once" : "deny",
+    });
   },
 );
+
+it("explains an unavailable saved model before sending it to the agent", async () => {
+  const { provider, request, calls } = fixture("resume");
+  await expect(
+    provider.run({ ...request, model: "missing" }, () => {}, new AbortController().signal),
+  ).rejects.toThrow(/does not offer model.*missing.*settings/);
+  expect(calls().map((call) => call.method)).toEqual(["initialize", "session/resume"]);
+});
+
+it("identifies a missing saved ACP session during load", async () => {
+  const { provider, request } = fixture("missing");
+  await expect(provider.run(request, () => {}, new AbortController().signal)).rejects.toBeInstanceOf(
+    SessionUnavailable,
+  );
+});
