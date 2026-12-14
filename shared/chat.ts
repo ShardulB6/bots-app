@@ -6,12 +6,24 @@ export interface Project {
   cwd: string;
 }
 
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  command?: string[];
+}
+
+export interface ProviderStatus {
+  state: "ready" | "signed-out" | "missing" | "error";
+  detail: string;
+  models: string[];
+}
+
 export interface Workspace {
   bots: ChatBot[];
   projects: Project[];
   folders: BotFolder[];
   cwd: string;
-  provider: string;
+  providers: ProviderInfo[];
 }
 
 export interface ChatBot extends Bot {

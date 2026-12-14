@@ -7,6 +7,7 @@ import { defineConfig } from "vite";
 import { createApp } from "./server/app.ts";
 import { openDb } from "./server/db.ts";
 import { claude } from "./server/providers/claude.ts";
+import { codex } from "./server/providers/codex.ts";
 import { fake } from "./server/providers/fake.ts";
 
 export default defineConfig({
@@ -29,7 +30,7 @@ export default defineConfig({
         const db = openDb(testing ? "data/fake.sqlite" : "data/bots.sqlite");
         const { app, close } = createApp(
           db,
-          testing ? fake : claude,
+          testing ? [fake] : [claude, codex],
           testing ? "data/fake-notes" : "data/notes",
           server.config.server.port,
         );

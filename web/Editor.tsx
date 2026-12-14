@@ -3,10 +3,13 @@ import { MAX_BOT_NOTES_CHARS, type BotFolder } from "../shared/bots.ts";
 import { groupCandidates, type ChatBot, type Project, type Workspace } from "../shared/chat.ts";
 import { api } from "./api.ts";
 import { BotAvatar, Sprite } from "./bots/BotAvatar.tsx";
+import { ProviderFields } from "./Providers.tsx";
 import { Icon } from "./Icon.tsx";
 
 export type Editor =
   | { kind: "bot"; location: string; group?: boolean }
+  | { kind: "providers" }
+  | { kind: "provider"; bot: ChatBot }
   | { kind: "notes"; bot: ChatBot }
   | { kind: "move"; bot: ChatBot }
   | { kind: "project"; item?: Project }
@@ -128,7 +131,7 @@ export function BotForm({
       <p className={`mt-2 text-sm text-stone-500 ${first ? "text-center" : ""}`}>
         {group
           ? "The first bot you select leads the chat, delegates work, and reports back to you."
-          : `Runs locally with ${data.provider}. History is saved on this device.`}
+          : "Bots run locally. History is saved on this device."}
       </p>
       <form onSubmit={submit} className="mt-6 grid gap-4">
         <label>
@@ -192,10 +195,7 @@ export function BotForm({
             </div>
           </fieldset>
         ) : (
-          <label>
-            Model <span>Optional</span>
-            <input name="model" placeholder={data.provider + " default"} spellCheck={false} />
-          </label>
+          <ProviderFields providers={data.providers} />
         )}
         {error && <p role="alert">{error}</p>}
         <div className="mt-1 flex gap-3">
@@ -301,7 +301,7 @@ export function Organize({
   cancel,
 }: {
   data: Workspace;
-  editor: Exclude<Editor, { kind: "bot" | "notes" }>;
+  editor: Exclude<Editor, { kind: "bot" | "notes" | "provider" | "providers" }>;
   save: (data: Workspace, location?: string) => void;
   cancel: () => void;
 }) {

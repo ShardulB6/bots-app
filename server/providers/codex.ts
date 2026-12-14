@@ -1,0 +1,93 @@
+import { probe, runJsonLines, type Provider, type ProviderEvent } from "./provider.ts";
+
+export function codexStream(emit: (event: ProviderEvent) => void) {
+  let complete = false;
+  let error = "";
+  const seen = new Set<string>();
+  const messages = new Map<string, string>();
+  return {
+    line(line: string) {
+      if (!line.trim()) return;
+      const record = JSON.parse(line);
+      if (record.type === "thread.started") emit({ type: "session", id: record.thread_id });
+      if (record.type === "turn.completed") complete = true;
+      // A recoverable connection error can precede a successful turn.
+      if (record.type === "error") error = record.message;
+      if (record.type === "turn.failed")
+        throw new Error(record.error?.message || error || "Codex failed.");
+      const item = record.item;
+      if (!item || !record.type.startsWith("item.")) return;
+      if (item.type === "agent_message") {
+        const previous = messages.get(item.id) ?? "";
+        const text = item.text.slice(previous.length);
+        if (text) emit({ type: "text", text });
+        messages.set(item.id, item.text);
+        return;
+      }
+      if (seen.has(item.id)) return;
+      seen.add(item.id);
+      switch (item.type) {
+        case "command_execution":
+          emit({ type: "tool", name: "Shell", input: item.command });
+          break;
+        case "mcp_tool_call":
+          emit({ type: "tool", name: item.tool, input: item.arguments });
+          break;
+        case "file_change":
+          emit({ type: "tool", name: "Edit", input: item.changes });
+          break;
+        case "web_search":
+          emit({ type: "tool", name: "Search", input: item.query });
+          break;
+        case "dynamic_tool_call":
+          emit({ type: "tool", name: item.tool, input: item.arguments });
+          break;
+      }
+    },
+    finish() {
+      if (!complete) throw new Error(error || "Codex exited without a result.");
+    },
+  };
+}
+
+export const codex: Provider = {
+  id: "codex",
+  name: "Codex",
+  async check() {
+    const auth = await probe("codex", ["login", "status"]);
+    if (auth.code === "ENOENT")
+      return {
+        state: "missing",
+        detail: "Install Codex CLI and make codex available on PATH.",
+        models: [],
+      };
+    if (auth.code !== 0) {
+      if (/not logged in|not signed in/i.test(auth.stdout + auth.stderr))
+        return { state: "signed-out", detail: "Run codex login in your terminal.", models: [] };
+      return { state: "error", detail: "Check codex login status in your terminal.", models: [] };
+    }
+    const { stdout } = await probe("codex", ["debug", "models"]);
+    const catalog: { slug: string; visibility: string }[] = JSON.parse(stdout || "{}").models ?? [];
+    return {
+      state: "ready",
+      detail: "Signed in",
+      models: catalog.filter((m) => m.visibility === "list").map((m) => m.slug),
+    };
+  },
+  async run({ cwd, prompt, model, sessionId, systemPrompt, mcpUrl }, emit, signal) {
+    const args = ["exec"];
+    if (sessionId) args.push("resume");
+    args.push(
+      "--json",
+      "--skip-git-repo-check",
+      "-c",
+      `developer_instructions=${JSON.stringify(systemPrompt)}`,
+      "-c",
+      `mcp_servers.bots.url=${JSON.stringify(mcpUrl)}`,
+    );
+    if (model) args.push("--model", model);
+    if (sessionId) args.push(sessionId);
+    args.push("-");
+    await runJsonLines("codex", args, cwd, prompt, signal, codexStream(emit));
+  },
+};

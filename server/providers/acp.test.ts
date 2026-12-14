@@ -1,0 +1,114 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { acp } from "./acp.ts";
+import type { ProviderEvent } from "./provider.ts";
+
+let dir: string;
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+function fixture(mode: string) {
+  dir = mkdtempSync(join(tmpdir(), "bots-acp-"));
+  const log = join(dir, "log");
+  const provider = acp({
+    id: "agent",
+    name: "Local",
+    command: [
+      process.execPath,
+      "--experimental-strip-types",
+      resolve("server/providers/fixtures/agent.ts"),
+      log,
+      mode,
+    ],
+  });
+  const events: ProviderEvent[] = [];
+  const request = {
+    cwd: dir,
+    model: "mini",
+    mcpUrl: "http://127.0.0.1:4321/api/mcp/example",
+    prompt: "hello",
+    systemPrompt: "role and notes",
+    sessionId: "existing",
+  };
+  const calls = () =>
+    readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  return { provider, request, events, calls };
+}
+
+it.each(["load", "resume"])("uses ACP session/%s and skips replayed messages", async (mode) => {
+  const { provider, request, events, calls } = fixture(mode);
+  expect(await provider.check()).toMatchObject({ state: "ready", models: ["mini"] });
+  expect(calls().map((c) => c.method)).toEqual(["initialize", "session/new"]);
+  await provider.run(request, (e) => events.push(e), new AbortController().signal);
+  expect(calls().slice(3)).toMatchObject([
+    {
+      method: "session/" + mode,
+      params: { cwd: dir, sessionId: "existing", mcpServers: [{ type: "http", url: request.mcpUrl }] },
+    },
+    { method: "session/set_config_option", params: { configId: "engine", value: "mini" } },
+    { method: "session/prompt", params: { sessionId: "existing" } },
+  ]);
+  expect(JSON.stringify(calls())).toContain("role and notes");
+  expect(events).toEqual([
+    { type: "session", id: "existing" },
+    { type: "text", text: "Hello" },
+    { type: "tool", name: "Read", input: { file: "a" } },
+    { type: "text", text: " there" },
+  ]);
+});
+
+it("supports older model menus, stdio MCP and agents without saved sessions", async () => {
+  const { provider, request, calls } = fixture("basic");
+  expect(await provider.check()).toMatchObject({ models: ["basic"] });
+  await provider.run(
+    {
+      ...request,
+      model: "basic",
+      history: () => [
+        { id: 1, prompt: "earlier", parts: [{ type: "text", text: "reply" }], status: "done" },
+      ],
+    },
+    () => {},
+    new AbortController().signal,
+  );
+  const [session, model, prompt] = calls().slice(-3);
+  expect(session.params.mcpServers[0]).toMatchObject({
+    command: process.execPath,
+    args: expect.arrayContaining([request.mcpUrl]),
+  });
+  expect(model).toMatchObject({ method: "session/set_model", params: { modelId: "basic" } });
+  expect(prompt.params.prompt[0].text).toMatch(/role and notes.*earlier.*reply.*hello/s);
+});
+
+it("reports missing and signed-out ACP commands", async () => {
+  const { provider } = fixture("signed-out");
+  expect(await provider.check()).toMatchObject({ state: "signed-out" });
+  expect(
+    await acp({ name: "Absent", id: "absent", command: [join(dir, "missing")] }).check(),
+  ).toMatchObject({ state: "missing" });
+});
+
+it("stops a running ACP child even while awaiting a prompt response", async () => {
+  const { provider, request } = fixture("wait");
+  const controller = new AbortController();
+  await expect(
+    provider.run(
+      { ...request, sessionId: null },
+      (e) => {
+        if (e.type === "text") controller.abort();
+      },
+      controller.signal,
+    ),
+  ).rejects.toThrow();
+  expect(controller.signal.aborted).toBe(true);
+});
+
+it("checks login and models without opening a session when ACP advertises both methods", async () => {
+  const { provider, calls } = fixture("options");
+  expect(await provider.check()).toEqual({ state: "ready", detail: "Signed in", models: ["mini"] });
+  expect(calls().map((c) => c.method)).toEqual(["initialize", "auth/status", "session/options"]);
+});

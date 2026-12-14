@@ -7,6 +7,9 @@ export function openDb(filename: string) {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
   db.exec(`
+    CREATE TABLE IF NOT EXISTS agents (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, command TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS projects (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL UNIQUE
     );
@@ -47,6 +50,18 @@ export function openDb(filename: string) {
     db.exec("ALTER TABLE turns ADD COLUMN sender TEXT");
   }
 
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'contextAfter'").get()) {
+    db.exec("ALTER TABLE chats ADD COLUMN contextAfter INTEGER NOT NULL DEFAULT 0");
+  }
+
+  // The transcript stays visible, but another agent must not inherit it on replay.
+  function resetSession(botId: string) {
+    db.prepare(
+      `UPDATE chats SET sessionId = NULL, contextAfter = coalesce((SELECT max(id) FROM turns), 0)
+      WHERE id = (SELECT max(id) FROM chats WHERE botId = ?)`,
+    ).run(botId);
+  }
+
   // The newest chat is current. Older ones retain their sessions and transcripts.
   function newChat(botId: string) {
     const { lastInsertRowid } = db.prepare("INSERT INTO chats (botId) VALUES (?)").run(botId);
@@ -55,6 +70,29 @@ export function openDb(filename: string) {
 
   return {
     close: () => db.close(),
+    agents: () =>
+      db
+        .prepare<[], { id: string; name: string; command: string }>(
+          "SELECT * FROM agents ORDER BY rowid",
+        )
+        .all()
+        .map((row) => ({ ...row, command: JSON.parse(row.command) as string[] })),
+    saveAgent: db.transaction((id: string, name: string, command: string[], reset: boolean) => {
+      if (reset) {
+        for (const bot of db
+          .prepare<[string], { id: string }>("SELECT id FROM bots WHERE provider = ?")
+          .all(id)) {
+          resetSession(bot.id);
+        }
+      }
+      db.prepare(
+        `INSERT INTO agents VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name, command = excluded.command`,
+      ).run(id, name, JSON.stringify(command));
+    }),
+    removeAgent(id: string) {
+      db.prepare("DELETE FROM agents WHERE id = ?").run(id);
+    },
     projects: () => db.prepare<[], Project>("SELECT * FROM projects ORDER BY rowid").all(),
     folders: () => db.prepare<[], BotFolder>("SELECT * FROM folders ORDER BY rowid").all(),
     createProject(project: Project) {
@@ -106,6 +144,12 @@ export function openDb(filename: string) {
       });
       newChat(bot.id);
     }),
+    changeProvider: db.transaction((ids: string[], provider: string, model: string, reset: boolean) => {
+      for (const id of ids) {
+        db.prepare("UPDATE bots SET provider = ?, model = ? WHERE id = ?").run(provider, model, id);
+        if (reset) resetSession(id);
+      }
+    }),
     moveBot(bot: ChatBot) {
       db.prepare("UPDATE bots SET projectId = ?, folderId = ?, cwd = ? WHERE id = ?").run(
         bot.projectId ?? null,
@@ -126,12 +170,17 @@ export function openDb(filename: string) {
     setSession(chatId: number, sessionId: string) {
       db.prepare("UPDATE chats SET sessionId = ? WHERE id = ?").run(sessionId, chatId);
     },
-    history(chatId: number): Turn[] {
+    history(chatId: number, currentSessionOnly = false): Turn[] {
+      const after = currentSessionOnly
+        ? db
+            .prepare<[number], { contextAfter: number }>("SELECT contextAfter FROM chats WHERE id = ?")
+            .get(chatId)!.contextAfter
+        : 0;
       return db
-        .prepare<[number], Omit<Turn, "parts"> & { parts: string }>(
-          "SELECT id, prompt, sender, parts, status, error FROM turns WHERE chatId = ? ORDER BY id",
+        .prepare<[number, number], Omit<Turn, "parts"> & { parts: string }>(
+          "SELECT id, prompt, sender, parts, status, error FROM turns WHERE chatId = ? AND id > ? ORDER BY id",
         )
-        .all(chatId)
+        .all(chatId, after)
         .map((row) => ({
           ...row,
           parts: JSON.parse(row.parts),

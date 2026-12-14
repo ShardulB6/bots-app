@@ -4,6 +4,9 @@ import type { Provider } from "./provider.ts";
 export const fake: Provider = {
   id: "fake",
   name: "Fake provider",
+  async check() {
+    return { state: "ready", detail: "Local test provider", models: ["echo"] };
+  },
   async run({ sessionId, prompt }, emit, signal) {
     emit({ type: "session", id: sessionId ?? crypto.randomUUID() });
     emit({ type: "text", text: "Checking…\n" });

@@ -10,6 +10,7 @@ import { botMcp, type McpRequest } from "./botMcp.ts";
 import { botPrompt } from "./botPrompt.ts";
 import type { openDb } from "./db.ts";
 import { botNotes, InvalidNotes } from "./notes.ts";
+import { acp } from "./providers/acp.ts";
 import type { Provider } from "./providers/provider.ts";
 
 function isDirectory(path: string) {
@@ -25,11 +26,12 @@ const directory = (value: string) => resolve(value.replace(/^~(?=\/|$)/, homedir
 
 export function createApp(
   db: ReturnType<typeof openDb>,
-  provider: Provider,
+  builtins: Provider[],
   notesDir: string,
   port = 4321,
 ) {
   const app = new Hono();
+  const providers = () => [...builtins, ...db.agents().map(acp)];
   const updates = new EventEmitter();
   const running = new Map<
     string,
@@ -60,9 +62,53 @@ export function createApp(
       projects: db.projects(),
       folders: db.folders(),
       cwd: process.cwd(),
-      provider: provider.name,
+      providers: providers().map(({ id, name, command }) => ({ id, name, command })),
     }),
   );
+
+  app.get("/api/providers/:id/status", async (c) => {
+    const provider = providers().find((p) => p.id === c.req.param("id"));
+    if (!provider) return c.json({ error: "Provider not found." }, 404);
+    try {
+      return c.json(await provider.check());
+    } catch {
+      return c.json({ state: "error", detail: "Check the CLI version and try again.", models: [] });
+    }
+  });
+
+  app.post("/api/providers", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const name = field(body?.name);
+    const command = body?.command;
+    const id = field(body?.id);
+    if (
+      !name ||
+      !Array.isArray(command) ||
+      !field(command[0]) ||
+      !command.every((word) => typeof word === "string" && !word.includes("\0"))
+    ) {
+      return c.json({ error: "Enter an agent name and command." }, 400);
+    }
+    const current = db.agents().find((a) => a.id === id);
+    if (id && !current) return c.json({ error: "Agent not found." }, 404);
+    if (providers().some((p) => p.id !== id && p.name.toLowerCase() === name.toLowerCase()))
+      return c.json({ error: "That provider name is already taken." }, 409);
+    const changed = !!current && JSON.stringify(current.command) !== JSON.stringify(command);
+    if (changed && [...running.values()].some((t) => t.speaker.provider === id))
+      return c.json({ error: "Stop this agent’s replies first." }, 409);
+    const agent = { id: id || crypto.randomUUID(), name, command };
+    db.saveAgent(agent.id, name, command, changed);
+    return c.json(agent, id ? 200 : 201);
+  });
+
+  app.post("/api/providers/:id/remove", (c) => {
+    const id = c.req.param("id");
+    if (!db.agents().some((agent) => agent.id === id)) return c.json({ error: "Agent not found." }, 404);
+    if (db.bots().some((b) => b.provider === id))
+      return c.json({ error: "Switch bots using this agent to another provider first." }, 409);
+    db.removeAgent(id);
+    return c.body(null, 204);
+  });
 
   app.post("/api/projects", async (c) => {
     const body = await c.req.json<Record<string, unknown>>().catch(() => null);
@@ -140,6 +186,25 @@ export function createApp(
     return c.json(moved);
   });
 
+  app.post("/api/bots/:id/provider", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const provider = field(body?.provider);
+    if (!providers().some((p) => p.id === provider)) return c.json({ error: "Choose a provider." }, 400);
+    const bots = db.bots();
+    const bot = bots.find((b) => b.id === c.req.param("id"));
+    if (!bot || bot.members) return c.json({ error: "Choose an individual bot." }, 400);
+    const affected = bots.filter((b) => resolveSpeakingBot(bots, b.id)?.speaker.id === bot.id);
+    if (affected.some((b) => running.has(b.id)))
+      return c.json({ error: "Stop the bot’s replies first." }, 409);
+    db.changeProvider(
+      affected.map((b) => b.id),
+      provider,
+      field(body?.model),
+      provider !== bot.provider,
+    );
+    return c.body(null, 204);
+  });
+
   app.post("/api/bots", async (c) => {
     const body = await c.req.json<Record<string, unknown>>().catch(() => null);
     const name = field(body?.name);
@@ -162,6 +227,9 @@ export function createApp(
         return c.json({ error: "Choose individual bots from the group’s project." }, 400);
       }
     }
+    const provider =
+      lead?.provider ?? (body.provider === undefined ? builtins[0].id : field(body.provider));
+    if (!providers().some((p) => p.id === provider)) return c.json({ error: "Choose a provider." }, 400);
     const bot: ChatBot = {
       id: crypto.randomUUID(),
       name,
@@ -169,7 +237,7 @@ export function createApp(
       role: field(body.role),
       members,
       model: lead ? lead.model : field(body.model),
-      provider: lead?.provider ?? provider.id,
+      provider,
     };
     db.createBot(bot);
     return c.json(bot, 201);
@@ -278,6 +346,8 @@ export function createApp(
     }
     try {
       const notes = botNotes(notesDir, speaker.id).read();
+      const provider = providers().find((p) => p.id === speaker.provider);
+      if (!provider) throw new Error("Choose an available provider for this bot.");
       await provider.run(
         {
           cwd: bot.cwd,
@@ -285,6 +355,7 @@ export function createApp(
           systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
           mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
           sessionId: chat.sessionId,
+          history: () => db.history(chat.id, true).slice(0, -1),
           prompt: turn.prompt,
         },
         (event) => {

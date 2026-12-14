@@ -11,6 +11,7 @@ import { BotAvatar } from "./bots/BotAvatar.tsx";
 import { Icon } from "./Icon.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 import { BotForm, NotesEditor, Organize, type Editor } from "./Editor.tsx";
+import { Providers, ChangeProvider } from "./Providers.tsx";
 import { api } from "./api.ts";
 import "./style.css";
 
@@ -82,16 +83,25 @@ function Messages({ bot, turns }: { bot: ChatBot; turns: Turn[] }) {
   );
 }
 
+function ProvidersButton({ open }: { open: () => void }) {
+  return (
+    <button className="button" aria-label="Providers" title="Providers" onClick={open}>
+      <Icon name="terminal" />
+      <span className="hidden sm:inline">Providers</span>
+    </button>
+  );
+}
+
 function Chat({
   bot,
   members,
-  provider,
+  providers,
   openMenu,
   edit,
 }: {
   bot: ChatBot;
   members: ChatBot[];
-  provider: string;
+  providers: Workspace["providers"];
   openMenu: () => void;
   edit: (editor: Editor) => void;
 }) {
@@ -153,6 +163,7 @@ function Chat({
             {bot.cwd}
           </p>
         </div>
+        <ProvidersButton open={() => edit({ kind: "providers" })} />
         <button
           className="button"
           aria-label="Notes"
@@ -224,13 +235,20 @@ function Chat({
             }}
           />
           <div className="mt-2 flex items-center justify-between gap-2 pl-2">
-            <span className="flex min-w-0 items-center gap-2 text-[13px] text-stone-500">
+            <button
+              type="button"
+              disabled={working}
+              title={`Change provider and model for ${speaker.name}`}
+              onClick={() => edit({ kind: "provider", bot: speaker })}
+              className="flex min-w-0 items-center gap-2 rounded-md py-1 pr-2 text-[13px] text-stone-500 hover:bg-stone-100"
+            >
               <Icon name="terminal" />
               <span className="truncate">
-                {provider}
+                {providers.find((p) => p.id === speaker.provider)?.name ?? "Unknown provider"}
                 {speaker.model && " · " + speaker.model}
               </span>
-            </span>
+              <Icon name="chevron" />
+            </button>
             {working ? (
               <button
                 type="button"
@@ -365,7 +383,7 @@ function App() {
       {current ? (
         <Chat
           key={current.id}
-          provider={data.provider}
+          providers={data.providers}
           bot={current}
           members={groupMembers(data.bots, current)}
           openMenu={() => setMenu(true)}
@@ -373,13 +391,14 @@ function App() {
         />
       ) : (
         <main className="flex flex-1 flex-col overflow-auto">
-          <button
-            className="m-5 self-start md:hidden"
-            aria-label="Show bots"
-            onClick={() => setMenu(true)}
-          >
-            <Icon name="menu" />
-          </button>
+          <div className="m-5 flex items-center justify-between">
+            <button className="md:hidden" aria-label="Show bots" onClick={() => setMenu(true)}>
+              <Icon name="menu" />
+            </button>
+            <div className="ml-auto">
+              <ProvidersButton open={() => edit({ kind: "providers" })} />
+            </div>
+          </div>
           <div className="m-auto w-full max-w-[498px] px-6 py-10">{botForm}</div>
         </main>
       )}
@@ -390,10 +409,14 @@ function App() {
             if (node && !node.open) node.showModal();
           }}
           onCancel={cancel}
-          className={`m-auto w-[92vw] ${editor.kind === "notes" ? "max-w-xl" : "max-w-[460px]"} rounded-3xl p-7 text-stone-900 shadow-2xl backdrop:bg-stone-950/25`}
+          className={`m-auto w-[92vw] ${editor.kind === "notes" || editor.kind === "providers" ? "max-w-xl" : "max-w-[460px]"} rounded-3xl p-7 text-stone-900 shadow-2xl backdrop:bg-stone-950/25`}
         >
           {editor.kind === "bot" ? (
             botForm
+          ) : editor.kind === "providers" ? (
+            <Providers data={data} save={setData} cancel={cancel} />
+          ) : editor.kind === "provider" ? (
+            <ChangeProvider bot={editor.bot} data={data} save={save} cancel={cancel} />
           ) : editor.kind === "notes" ? (
             <NotesEditor bot={editor.bot} close={cancel} />
           ) : (

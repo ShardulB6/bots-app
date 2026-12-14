@@ -24,8 +24,16 @@ function tempDirectory() {
 function start(filename = ":memory:") {
   const db = openDb(filename);
   const run = vi.fn(fake.run);
+  const other = vi.fn(fake.run);
   const notesDir = join(filename === ":memory:" ? tempDirectory() : dirname(filename), "notes");
-  const { app, close } = createApp(db, { ...fake, run }, notesDir);
+  const { app, close } = createApp(
+    db,
+    [
+      { ...fake, run },
+      { ...fake, id: "other", name: "Other", run: other },
+    ],
+    notesDir,
+  );
   cleanup.push(close);
   const request = (path: string, data = {}) =>
     app.request("/api/" + path, {
@@ -56,7 +64,7 @@ function start(filename = ":memory:") {
       return JSON.parse(value!.slice("data: ".length)) as ChatEvent;
     };
   }
-  return { app, db, run, create, post, request, add, subscribe, close, notesDir };
+  return { app, db, run, other, create, post, request, add, subscribe, close, notesDir };
 }
 
 it("streams text and tool calls, then restores history and resumes after a restart", async () => {
@@ -366,6 +374,7 @@ it("restores the selected lead, keeps a separate group session, and delegates in
   const member = await initial.add<ChatBot>("bots", {
     name: "Scout",
     model: "worker",
+    provider: "other",
     cwd: tempDirectory(),
   });
   const lead = await initial.create();
@@ -382,7 +391,7 @@ it("restores the selected lead, keeps a separate group session, and delegates in
   initial.db.setSession(initial.db.currentChat(member.id)!.id, "scout-session");
   initial.close();
 
-  const { db, app, post, run, subscribe } = start(filename);
+  const { db, app, post, run, other, subscribe } = start(filename);
   expect(db.bots().at(-1)).toEqual(group);
   const history = (id: string) => db.history(db.currentChat(id)!.id);
   const read = await subscribe(member.id);
@@ -396,7 +405,8 @@ it("restores the selected lead, keeps a separate group session, and delegates in
   expect((await post(`/${group.id}/messages`, { prompt: "Prepare" })).status).toBe(202);
   expect(await read()).toMatchObject({ turn: { prompt: "Review", sender: "Crew", status: "running" } });
   await vi.waitFor(() => expect(history(group.id)[0].status).toBe("done"));
-  const [[leader], [worker]] = run.mock.calls;
+  const [[leader]] = run.mock.calls;
+  const [[worker]] = other.mock.calls;
   expect(leader).toMatchObject({
     model: lead.model,
     cwd: group.cwd,
@@ -479,4 +489,49 @@ it("rejects bad tool arguments, self-messages and ambiguous targets without spaw
     expect((await call({ bot, message: "Hi" })).result.isError).toBe(true);
   }
   expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("persists ACP commands, rejects invalid providers and protects agents in use", async () => {
+  const file = join(tempDirectory(), "chat.db");
+  const first = start(file);
+  expect((await first.request("providers", { name: "Bad", command: [] })).status).toBe(400);
+  expect((await first.post("", { name: "Mistake", provider: "missing" })).status).toBe(400);
+  const command = [join(tempDirectory(), "absent"), "a b"];
+  const agent = await first.add<{ id: string }>("providers", { name: "Local", command });
+  const bot = await first.add<ChatBot>("bots", { name: "Bot", provider: agent.id });
+  first.close();
+  const { app, request, post } = start(file);
+  const workspace = (await (await app.request("/api/bots")).json()) as Workspace;
+  expect(workspace.providers).toContainEqual({ id: agent.id, name: "Local", command });
+  expect(await (await app.request("/api/providers/" + agent.id + "/status")).json()).toMatchObject({
+    state: "missing",
+  });
+  const remove = "providers/" + agent.id + "/remove";
+  expect((await request(remove)).status).toBe(409);
+  expect((await post("/" + bot.id + "/provider", { provider: "fake" })).status).toBe(204);
+  expect((await request(remove)).status).toBe(204);
+});
+
+it("switches a lead and its groups together without passing old session IDs to another provider", async () => {
+  const { db, create, add, post, other } = start();
+  const lead = await create();
+  const group = await add<ChatBot>("bots", { name: "Crew", members: [lead.id] });
+  for (const bot of [lead, group]) db.setSession(db.currentChat(bot.id)!.id, "old");
+  const chatId = db.currentChat(group.id)!.id;
+  const past = db.start(chatId, "private to the first provider");
+  db.save({ ...past, status: "done" });
+  const change = "/" + lead.id + "/provider";
+  expect((await post(change, { provider: "fake", model: "new" })).status).toBe(204);
+  expect(db.currentChat(group.id)?.sessionId).toBe("old");
+  expect((await post(change, { provider: "other", model: "test2" })).status).toBe(204);
+  for (const bot of db.bots()) {
+    expect(bot).toMatchObject({ provider: "other", model: "test2" });
+    expect(db.currentChat(bot.id)?.sessionId).toBeNull();
+  }
+  await post("/" + group.id + "/messages", { prompt: "Hello" });
+  expect(other.mock.calls[0][0]).toMatchObject({ model: "test2", sessionId: null });
+  expect(db.history(chatId)).toHaveLength(2);
+  expect(other.mock.calls[0][0].history?.()).toEqual([]);
+  expect((await post(change, { provider: "fake" })).status).toBe(409);
+  await post("/" + group.id + "/stop");
 });

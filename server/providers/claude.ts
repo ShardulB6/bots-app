@@ -1,6 +1,4 @@
-import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
-import type { Provider, ProviderEvent } from "./provider.ts";
+import { probe, runJsonLines, type Provider, type ProviderEvent } from "./provider.ts";
 
 // Partial text is repeated in assistant records. Use those records for tools
 // and for replies where Claude didn't send any deltas.
@@ -50,6 +48,50 @@ export function claudeStream(emit: (event: ProviderEvent) => void) {
 export const claude: Provider = {
   id: "claude",
   name: "Claude Code",
+  async check() {
+    const auth = await probe("claude", ["auth", "status", "--json"]);
+    if (auth.code === "ENOENT")
+      return {
+        state: "missing",
+        detail: "Install Claude Code and make claude available on PATH.",
+        models: [],
+      };
+    const loggedIn = JSON.parse(auth.stdout || "{}").loggedIn;
+    if (loggedIn === false)
+      return { state: "signed-out", detail: "Run claude auth login in your terminal.", models: [] };
+    if (!loggedIn)
+      return { state: "error", detail: "Check claude auth status in your terminal.", models: [] };
+
+    // Ask for the CLI's model menu without starting a conversation.
+    const { stdout } = await probe(
+      "claude",
+      [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+      ],
+      JSON.stringify({
+        type: "control_request",
+        request_id: "models",
+        request: { subtype: "initialize" },
+      }) + "\n",
+    );
+    const response = stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .find((record) => record.type === "control_response");
+    const models =
+      response?.response?.response?.models
+        ?.map((model: { value: string }) => model.value)
+        .filter((id: string) => id !== "default") ?? [];
+    return { state: "ready", detail: "Signed in", models };
+  },
   async run({ prompt, systemPrompt, mcpUrl, cwd, sessionId, model }, emit, signal) {
     const args = [
       "-p",
@@ -71,40 +113,6 @@ export const claude: Provider = {
     if (model) args.push("--model", model);
     if (sessionId) args.push("--resume", sessionId);
 
-    const child = spawn("claude", args, { cwd, signal });
-    const stream = claudeStream(emit);
-    let stderr = "";
-    let failure: Error | undefined;
-    child.stderr.setEncoding("utf8").on("data", (text) => {
-      stderr = (stderr + text).slice(-4000);
-    });
-    child.on("error", (error) => {
-      failure ??=
-        (error as NodeJS.ErrnoException).code === "ENOENT"
-          ? new Error(
-              "Could not start Claude Code. Check the working folder and that claude is on PATH.",
-            )
-          : error;
-    });
-    child.stdin.on("error", (error) => {
-      failure ??= error;
-    });
-    const lines = createInterface({ input: child.stdout });
-    lines.on("line", (line) => {
-      if (failure || signal.aborted) return;
-      try {
-        stream.line(line);
-      } catch (error) {
-        failure =
-          error instanceof SyntaxError ? new Error("Invalid JSON from Claude Code.") : (error as Error);
-        child.kill();
-      }
-    });
-    const exited = new Promise<number | null>((resolve) => child.once("close", resolve));
-    child.stdin.end(prompt);
-    const code = await exited;
-    if (failure) throw failure;
-    if (code !== 0) throw new Error(stderr.trim() || `Claude Code exited with code ${code}.`);
-    stream.finish();
+    await runJsonLines("claude", args, cwd, prompt, signal, claudeStream(emit));
   },
 };

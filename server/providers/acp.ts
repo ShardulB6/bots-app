@@ -1,0 +1,204 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { resolve } from "node:path";
+import { Readable, Writable } from "node:stream";
+import {
+  client,
+  ndJsonStream,
+  PROTOCOL_VERSION,
+  RequestError,
+  type McpServer,
+  type NewSessionRequest,
+  type SessionConfigOption,
+  type SessionUpdate,
+} from "@agentclientprotocol/sdk/unstable";
+import type { ProviderInfo, ProviderStatus } from "../../shared/chat.ts";
+import type { Provider, ProviderEvent, TurnRequest } from "./provider.ts";
+
+function mcpServer(url: string, http?: boolean): McpServer {
+  if (http) return { type: "http", name: "bots", url, headers: [] };
+  return {
+    name: "bots",
+    command: process.execPath,
+    args: ["--experimental-strip-types", resolve("server/mcpStdio.ts"), url],
+    env: [],
+  };
+}
+
+function modelMenu(session: {
+  configOptions?: SessionConfigOption[] | null;
+  models?: { availableModels: { modelId: string }[] };
+}) {
+  const option = session.configOptions?.find((o) => o.category === "model" || o.id === "model");
+  if (option?.type === "select") {
+    const models = option.options.flatMap((o) =>
+      "options" in o ? o.options.map((item) => item.value) : [o.value],
+    );
+    return { configId: option.id, models };
+  }
+  // Older agents use session/set_model and advertise availableModels.
+  return { models: session.models?.availableModels.map((m) => m.modelId) ?? [] };
+}
+
+function streamUpdates(emit: (event: ProviderEvent) => void) {
+  const tools = new Set<string>();
+  return (update: SessionUpdate) => {
+    if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+      emit({ type: "text", text: update.content.text });
+    } else if (
+      (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
+      update.title &&
+      !tools.has(update.toolCallId)
+    ) {
+      tools.add(update.toolCallId);
+      emit({ type: "tool", name: update.title, input: update.rawInput ?? update.kind });
+    }
+  };
+}
+
+export function acp(info: ProviderInfo & { command: string[] }): Provider {
+  const [file, ...args] = info.command;
+  const signedOut: ProviderStatus = {
+    state: "signed-out",
+    detail: `Sign in to ${info.name} in your terminal, then refresh.`,
+    models: [],
+  };
+  async function session(
+    turn?: TurnRequest,
+    emit?: (event: ProviderEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<ProviderStatus> {
+    const cwd = turn?.cwd ?? process.cwd();
+    const child = spawn(file, args, { cwd });
+    child.stderr.resume();
+    await once(child, "spawn");
+    let active: string | undefined;
+    const update = emit && streamUpdates(emit);
+    const connection = client({ name: "bots" })
+      .onRequest("session/request_permission", () => ({ outcome: { outcome: "cancelled" } }))
+      .onNotification("session/update", ({ params }) => {
+        // session/load may replay the entire chat before returning.
+        if (active && params.sessionId === active) update?.(params.update);
+      })
+      .connect(
+        ndJsonStream(
+          Writable.toWeb(child.stdin),
+          Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+        ),
+      );
+    const stop = () => {
+      connection.close();
+      if (!child.killed && child.exitCode === null) child.kill();
+    };
+    const timer = setTimeout(stop, 15000);
+    signal?.addEventListener("abort", stop, { once: true });
+    try {
+      signal?.throwIfAborted();
+      const init = await connection.agent.request("initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      if (init.protocolVersion !== PROTOCOL_VERSION) throw new Error("Unsupported ACP version.");
+      const caps = init.agentCapabilities;
+      const sessions = caps?.sessionCapabilities;
+      let detail: string | undefined;
+      if (!turn && caps?.auth?.status) {
+        const { state } = await connection.agent.request("auth/status", {});
+        if (state === "unauthenticated") return signedOut;
+        if (state === "authenticated") detail = "Signed in";
+        if (state === "not_required") detail = "No sign-in required";
+      }
+      if (!turn && sessions?.options) {
+        const options = await connection.agent.request("session/options", { cwd });
+        return {
+          state: "ready",
+          detail: detail ?? "Agent available",
+          models: modelMenu(options).models,
+        };
+      }
+      const params: NewSessionRequest = {
+        cwd,
+        mcpServers: turn ? [mcpServer(turn.mcpUrl, caps?.mcpCapabilities?.http)] : [],
+        systemPrompt:
+          turn && sessions?.systemPrompt
+            ? { mode: "append", content: [{ type: "text", text: turn.systemPrompt }] }
+            : undefined,
+      };
+      const existing = turn?.sessionId ?? "";
+      const resume = existing && (sessions?.resume || caps?.loadSession);
+      const result = resume
+        ? await connection.agent.request(sessions?.resume ? "session/resume" : "session/load", {
+            ...params,
+            sessionId: existing,
+          })
+        : await connection.agent.request("session/new", params);
+      const { models, configId } = modelMenu(result);
+      if (turn) {
+        const sessionId = "sessionId" in result ? result.sessionId : existing;
+        if (typeof sessionId !== "string" || !sessionId)
+          throw new Error("The agent did not return a session ID.");
+        emit?.({ type: "session", id: sessionId });
+        if (turn.model) {
+          if (configId)
+            await connection.agent.request("session/set_config_option", {
+              sessionId,
+              configId,
+              value: turn.model,
+            });
+          else await connection.agent.request("session/set_model", { sessionId, modelId: turn.model });
+        }
+        const blocks = [];
+        if (!sessions?.systemPrompt) blocks.push(turn.systemPrompt);
+        // Some agents cannot re-open a session after their process exits.
+        if (existing && !resume) {
+          for (const past of turn.history?.() ?? []) {
+            const reply = past.parts.map((p) => (p.type === "text" ? p.text : "")).join("");
+            blocks.push(`User: ${past.prompt}\nAssistant: ${reply}`);
+          }
+        }
+        blocks.push(turn.prompt);
+        active = sessionId;
+        clearTimeout(timer);
+        const { stopReason } = await connection.agent.request("session/prompt", {
+          sessionId,
+          prompt: [{ type: "text", text: blocks.join("\n\n") }],
+        });
+        if (stopReason !== "end_turn") throw new Error(`${info.name} stopped (${stopReason}).`);
+      }
+      return { state: "ready", detail: detail ?? "Session available", models };
+    } catch (error) {
+      if (error instanceof RequestError && error.code === -32000) {
+        if (!turn) return signedOut;
+        throw new Error(signedOut.detail);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      stop();
+    }
+  }
+  return {
+    ...info,
+    async check() {
+      try {
+        return await session();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT")
+          return {
+            state: "missing",
+            detail: `Install ${info.name} or correct the executable path.`,
+            models: [],
+          };
+        return {
+          state: "error",
+          detail: "Check the command and confirm that it starts an ACP agent over stdio.",
+          models: [],
+        };
+      }
+    },
+    async run(request, emit, signal) {
+      await session(request, emit, signal);
+    },
+  };
+}
