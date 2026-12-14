@@ -1,0 +1,276 @@
+import { useState, type FormEvent } from "react";
+import type { BotFolder } from "../shared/bots.ts";
+import type { ChatBot, Project, Workspace } from "../shared/chat.ts";
+import { api } from "./api.ts";
+import { Sprite } from "./bots/BotAvatar.tsx";
+import { Icon } from "./Icon.tsx";
+
+export type Editor =
+  | { kind: "bot"; location: string }
+  | { kind: "move"; bot: ChatBot }
+  | { kind: "project"; item?: Project }
+  | { kind: "folder"; project: Project; item?: BotFolder };
+
+function Location({
+  data,
+  value,
+  change,
+  cwd,
+}: {
+  data: Workspace;
+  value: string;
+  change: (id: string) => void;
+  cwd: string;
+}) {
+  const folder = data.folders.find((f) => f.id === value);
+  const project = data.projects.find((p) => p.id === (folder?.projectId ?? value));
+  return (
+    <>
+      {data.projects.length > 0 && (
+        <label>
+          Location
+          <select
+            name={folder ? "folderId" : "projectId"}
+            value={value}
+            onChange={(e) => change(e.target.value)}
+          >
+            <option value="">Unfiled</option>
+            {data.projects.map((p) => (
+              <optgroup key={p.id} label={p.name}>
+                <option value={p.id}>{p.name}</option>
+                {data.folders
+                  .filter((f) => f.projectId === p.id)
+                  .map((f) => (
+                    <option value={f.id} key={f.id}>
+                      {p.name} / {f.name}
+                    </option>
+                  ))}
+              </optgroup>
+            ))}
+          </select>
+        </label>
+      )}
+      <label>
+        Working folder
+        <div className="relative">
+          <div className="absolute top-3 left-3 text-stone-500">
+            <Icon name="folder" />
+          </div>
+          <input
+            name="cwd"
+            required
+            defaultValue={project?.cwd ?? cwd}
+            key={project?.id ?? "unfiled"}
+            readOnly={!!project}
+            spellCheck={false}
+            title={project?.cwd}
+            className="pl-10! font-mono text-[13px]! read-only:bg-stone-100 read-only:text-stone-600"
+          />
+        </div>
+      </label>
+    </>
+  );
+}
+
+export function BotForm({
+  data,
+  first,
+  location,
+  change,
+  save,
+  cancel,
+  nameInput,
+}: {
+  nameInput: React.Ref<HTMLInputElement>;
+  data: Workspace;
+  first: boolean;
+  location: string;
+  change: (id: string) => void;
+  save: (bot: ChatBot) => void;
+  cancel: () => void;
+}) {
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      save(await api<ChatBot>("bots", Object.fromEntries(new FormData(e.currentTarget))));
+    } catch (e) {
+      setError((e as Error).message);
+      setSaving(false);
+    }
+  }
+  return (
+    <>
+      {first && (
+        <div className="sprites flex items-end justify-center">
+          <Sprite bot={{ id: "left", avatar: "Puff" }} className="size-16 -rotate-12" />
+          <Sprite bot={{ id: "middle", avatar: "Pop" }} className="mb-2 size-21 rotate-6" />
+          <Sprite bot={{ id: "right", avatar: "Loop" }} className="size-16 rotate-12" />
+        </div>
+      )}
+      <h1
+        id={first ? undefined : "editor-title"}
+        className={first ? "mt-5 text-center text-3xl font-semibold tracking-tight" : "dialog-title"}
+      >
+        {first ? "Create your first bot" : "Create a bot"}
+      </h1>
+      <p className={`mt-2 text-sm text-stone-500 ${first ? "text-center" : ""}`}>
+        Runs locally with {data.provider}. History is saved on this device.
+      </p>
+      <form onSubmit={submit} className="mt-6 grid gap-4">
+        <label>
+          Bot name
+          <input ref={nameInput} name="name" required placeholder="e.g. Atlas" autoComplete="off" />
+        </label>
+        <label>
+          Role <span>Optional</span>
+          <textarea name="role" rows={2} placeholder="What should this bot help you with?" />
+        </label>
+        <Location data={data} value={location} change={change} cwd={data.cwd} />
+        <label>
+          Model <span>Optional</span>
+          <input name="model" placeholder={data.provider + " default"} spellCheck={false} />
+        </label>
+        {error && <p role="alert">{error}</p>}
+        <div className="mt-1 flex gap-3">
+          {!first && (
+            <button type="button" className="button" onClick={cancel}>
+              Cancel
+            </button>
+          )}
+          <button className="button primary flex-1" disabled={saving}>
+            Create bot <Icon name="arrow" />
+          </button>
+        </div>
+      </form>
+    </>
+  );
+}
+
+export function Organize({
+  data,
+  editor,
+  save,
+  cancel,
+}: {
+  data: Workspace;
+  editor: Exclude<Editor, { kind: "bot" }>;
+  save: (data: Workspace, location?: string) => void;
+  cancel: () => void;
+}) {
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [location, setLocation] = useState(
+    editor.kind === "move" ? (editor.bot.folderId ?? editor.bot.projectId ?? "") : "",
+  );
+  const item = editor.kind !== "move" ? editor.item : undefined;
+  let title = editor.kind === "project" ? "Add project" : "New folder";
+  let action = editor.kind === "project" ? "Add project" : "Create folder";
+  if (editor.kind === "move") {
+    title = `Move ${editor.bot.name}`;
+    action = "Move bot";
+  } else if (item) {
+    title = removing ? `Remove ${item.name}?` : `Manage ${editor.kind}`;
+    action = removing ? "Remove" : "Save";
+  }
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setSaving(true);
+    const body = Object.fromEntries(new FormData(e.currentTarget));
+    try {
+      let added: string | undefined;
+      if (editor.kind === "move") {
+        await api(`bots/${editor.bot.id}/location`, body);
+        added = location;
+      } else if (item) {
+        await api(`${editor.kind}s/${item.id}/${removing ? "remove" : "rename"}`, body);
+      } else {
+        if (editor.kind === "folder") body.projectId = editor.project.id;
+        const result = await api<{ id: string }>(editor.kind + "s", body);
+        added = result.id;
+      }
+      save(await api<Workspace>("bots"), added);
+    } catch (e) {
+      setError((e as Error).message);
+      setSaving(false);
+    }
+  }
+  return (
+    <form onSubmit={submit} className="grid gap-5">
+      <h2 id="editor-title" className="dialog-title">
+        {title}
+      </h2>
+      {removing ? (
+        <p className="text-sm text-stone-600">
+          {editor.kind === "project"
+            ? "Bots will move to Unfiled and keep their working directories. Files on disk will stay untouched."
+            : "Bots will move to the top level of this project."}{" "}
+          All chats will be kept.
+        </p>
+      ) : editor.kind === "move" ? (
+        <Location data={data} value={location} change={setLocation} cwd={editor.bot.cwd} />
+      ) : editor.kind === "project" ? (
+        <>
+          <label>
+            Project directory
+            <input
+              name="cwd"
+              required
+              readOnly={!!item}
+              defaultValue={editor.item?.cwd}
+              placeholder="~/work/my-project"
+              spellCheck={false}
+              className="font-mono text-sm! read-only:bg-stone-100"
+            />
+          </label>
+          <label>
+            Project name {!item && <span>Optional</span>}
+            <input
+              name="name"
+              defaultValue={item?.name}
+              required={!!item}
+              placeholder="Use directory name"
+            />
+          </label>
+        </>
+      ) : (
+        <>
+          <p className="text-sm text-stone-500">
+            Organize bots in {editor.project.name}. They’ll still run in the project directory.
+          </p>
+          <label>
+            Folder name
+            <input name="name" required defaultValue={item?.name} placeholder="e.g. Design" />
+          </label>
+        </>
+      )}
+      {error && <p role="alert">{error}</p>}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {item && !removing && (
+          <button
+            type="button"
+            className="mr-auto text-sm font-medium text-red-700"
+            onClick={() => {
+              setRemoving(true);
+              setError("");
+            }}
+          >
+            Remove {editor.kind}
+          </button>
+        )}
+        <button className="button" type="button" onClick={cancel}>
+          Cancel
+        </button>
+        <button
+          disabled={saving}
+          className={removing ? "button bg-red-700! text-white!" : "button primary"}
+        >
+          {action}
+        </button>
+      </div>
+    </form>
+  );
+}

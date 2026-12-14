@@ -1,0 +1,31 @@
+const icons = {
+  chevron: "m9 6 6 6-6 6",
+  search: "M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Zm-2 6 5 5",
+  more: "M5 12h.3M12 12h.3M19 12h.3",
+  project:
+    "M4 6h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1ZM8 6V3h8v3M3 11h18m-10 0v2h2v-2",
+  add: "M5 12h14M12 5v14",
+  folder: "M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18",
+  arrow: "M4 12h16m-6-6 6 6-6 6",
+  send: "M12 20V4m-7 7 7-7 7 7",
+  chat: "M12 3H5a2 2 0 0 0-2 2v16l4-4h12a2 2 0 0 0 2-2v-4M18 2v6m-3-3h6",
+  menu: "M3 6h18M3 12h18M3 18h18",
+  terminal: "m4 5 7 7-7 7m9-1h7",
+};
+
+export function Icon({ name }: { name: keyof typeof icons }) {
+  return (
+    <svg
+      aria-hidden
+      className="size-[18px] shrink-0"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={name === "more" ? 3 : 1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d={icons[name]} />
+    </svg>
+  );
+}

@@ -1,0 +1,95 @@
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { expect, it, vi } from "vitest";
+import { claude, claudeStream } from "./claude.ts";
+import type { ProviderEvent } from "./provider.ts";
+
+const spawn = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", () => ({ spawn }));
+
+it("resumes the saved session and sends the message on stdin", async () => {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+  });
+  spawn.mockReturnValueOnce(child);
+  const { signal } = new AbortController();
+  const emit = vi.fn();
+  const reply = claude.run(
+    {
+      cwd: "/project",
+      model: "test",
+      sessionId: "saved",
+      systemPrompt: "You are Atlas.",
+      prompt: "--help\nHello",
+    },
+    emit,
+    signal,
+  );
+  expect(spawn).toHaveBeenCalledWith(
+    "claude",
+    [
+      "-p",
+      "--verbose",
+      "--output-format",
+      "stream-json",
+      "--include-partial-messages",
+      "--append-system-prompt",
+      "You are Atlas.",
+      "--model",
+      "test",
+      "--resume",
+      "saved",
+    ],
+    { cwd: "/project", signal },
+  );
+  expect(child.stdin.read().toString()).toBe("--help\nHello");
+  child.stdout.write('{"type":"result","subtype":"success","result":"Hi"}\n');
+  child.emit("close", 0);
+  await reply;
+  expect(emit).toHaveBeenCalledWith({ type: "text", text: "Hi" });
+});
+
+it("reads Claude's stream without repeating partial text or nested tool replies", () => {
+  const events: ProviderEvent[] = [];
+  const stream = claudeStream((event) => events.push(event));
+  const send = (record: unknown) => stream.line(JSON.stringify(record));
+  send({ type: "system", subtype: "init", session_id: "session" });
+  for (const text of ["Look", "ing"]) {
+    send({
+      type: "stream_event",
+      event: { type: "content_block_delta", delta: { type: "text_delta", text } },
+    });
+  }
+  send({
+    type: "assistant",
+    message: {
+      content: [
+        { type: "text", text: "Looking" },
+        { type: "tool_use", name: "Read", input: { file_path: "SPEC.md" } },
+      ],
+    },
+  });
+  send({
+    type: "assistant",
+    parent_tool_use_id: "nested",
+    message: { content: [{ type: "text", text: "Hidden" }] },
+  });
+  send({ type: "assistant", message: { content: [{ type: "text", text: "Found it" }] } });
+  send({ type: "result", subtype: "success", result: "Found it" });
+  stream.finish();
+  expect(events).toEqual([
+    { type: "session", id: "session" },
+    { type: "text", text: "Look" },
+    { type: "text", text: "ing" },
+    { type: "tool", name: "Read", input: { file_path: "SPEC.md" } },
+    { type: "text", text: "Found it" },
+  ]);
+});
+
+it("reports unsuccessful or incomplete responses", () => {
+  const stream = claudeStream(() => {});
+  expect(() => stream.line('{"type":"result","is_error":true,"result":"Sign in"}')).toThrow("Sign in");
+  expect(() => stream.finish()).toThrow("without a result");
+});

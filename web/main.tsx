@@ -1,0 +1,364 @@
+import { useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import type { ChatBot, ChatEvent, Turn, Workspace } from "../shared/chat.ts";
+import { BotAvatar } from "./bots/BotAvatar.tsx";
+import { Icon } from "./Icon.tsx";
+import { Sidebar } from "./Sidebar.tsx";
+import { BotForm, Organize, type Editor } from "./Editor.tsx";
+import { api } from "./api.ts";
+import "./style.css";
+
+function Brand() {
+  return (
+    <div className="flex items-center gap-2 text-[22px] font-bold tracking-tight">
+      <svg aria-hidden width="30" height="30" viewBox="0 0 30 30">
+        <rect width="30" height="30" rx="9" fill="#ff582c" />
+        <path d="M15 6v5" stroke="white" strokeWidth="2" />
+        <rect x="6" y="10" width="18" height="13" rx="5" fill="white" />
+        <path d="M12 15v3m6-3v3" stroke="#27251f" strokeWidth="2.4" strokeLinecap="round" />
+      </svg>
+      Bots
+    </div>
+  );
+}
+
+function Messages({ bot, turns }: { bot: ChatBot; turns: Turn[] }) {
+  const list = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  useEffect(() => {
+    if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [turns]);
+  return (
+    <div
+      className="min-h-0 flex-1 overflow-y-auto"
+      ref={list}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
+      }}
+    >
+      <div className="mx-auto max-w-3xl space-y-10 px-6 py-8 text-[15px] leading-7 wrap-anywhere">
+        {turns.map((turn) => (
+          <article key={turn.id}>
+            <div className="ml-auto w-fit max-w-[86%] rounded-2xl bg-stone-100 px-4 py-2.5 whitespace-pre-wrap">
+              {turn.prompt}
+            </div>
+            <div className="mt-6 flex items-center gap-2 font-semibold">
+              <BotAvatar bot={bot} className="size-6" working={turn.status === "running"} />
+              {bot.name}
+            </div>
+            <div className="mt-2 space-y-3">
+              {turn.parts.map((part, i) =>
+                part.type === "text" ? (
+                  <p className="whitespace-pre-wrap" key={i}>
+                    {part.text}
+                  </p>
+                ) : (
+                  <details key={i} className="rounded-xl border border-stone-200 px-3 py-1.5 text-sm">
+                    <summary className="cursor-pointer font-mono">{part.name}</summary>
+                    <pre className="mt-2 overflow-auto text-xs whitespace-pre-wrap">
+                      {JSON.stringify(part.input, null, 2)}
+                    </pre>
+                  </details>
+                ),
+              )}
+              {turn.status === "running" && (
+                <p className="animate-pulse text-sm text-stone-500">Working…</p>
+              )}
+              {turn.status === "stopped" && <p className="text-sm text-stone-500">Stopped</p>}
+              {turn.error && <p role="alert">{turn.error}</p>}
+            </div>
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Chat({
+  bot,
+  provider,
+  openMenu,
+  move,
+}: {
+  bot: ChatBot;
+  provider: string;
+  openMenu: () => void;
+  move: () => void;
+}) {
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [online, setOnline] = useState<boolean>();
+  const [error, setError] = useState("");
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const working = turns.at(-1)?.status === "running";
+  const path = "bots/" + bot.id;
+  useEffect(() => {
+    const source = new EventSource("/api/" + path + "/events");
+    source.onerror = () => setOnline(false);
+    source.onmessage = (e) => {
+      const event: ChatEvent = JSON.parse(e.data);
+      setOnline(true);
+      if ("history" in event) setTurns(event.history);
+      else
+        setTurns((prev) =>
+          prev.at(-1)?.id === event.turn.id ? [...prev.slice(0, -1), event.turn] : [...prev, event.turn],
+        );
+    };
+    return () => source.close();
+  }, [path]);
+
+  async function action(route: "messages" | "stop" | "new") {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(path + "/" + route, route === "messages" ? { prompt: draft } : {});
+      if (route === "messages") setDraft((value) => (value === draft ? "" : value));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="flex min-w-0 flex-1 flex-col">
+      <header className="flex items-center gap-3 border-b border-stone-200 px-5 py-4">
+        <button aria-label="Show bots" onClick={openMenu} className="md:hidden">
+          <Icon name="menu" />
+        </button>
+        <BotAvatar bot={bot} />
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate font-semibold">{bot.name}</h1>
+          <p className="truncate text-xs text-stone-500" title={bot.cwd}>
+            {bot.cwd}
+          </p>
+        </div>
+        <button
+          className="button"
+          aria-label="Move bot"
+          title="Move bot"
+          disabled={working}
+          onClick={move}
+        >
+          <Icon name="folder" />
+          <span className="hidden sm:inline">Move</span>
+        </button>
+        <button
+          className="button"
+          disabled={busy || working || !turns.length || !online}
+          onClick={() => action("new")}
+          title="Archive this conversation and start a new one"
+        >
+          <Icon name="chat" />
+          New chat
+        </button>
+      </header>
+      {turns.length ? (
+        <Messages bot={bot} turns={turns} />
+      ) : (
+        <div className="m-auto min-h-0 max-w-lg overflow-auto p-6 text-center wrap-anywhere">
+          {online && (
+            <>
+              <BotAvatar bot={bot} className="mx-auto size-16" />
+              <h2 className="mt-4 text-2xl font-semibold tracking-tight">Chat with {bot.name}</h2>
+              <p className="mt-2 line-clamp-3 text-stone-500">
+                {bot.role || "Send a message to get started."}
+              </p>
+            </>
+          )}
+        </div>
+      )}
+      <div className="mx-auto w-full max-w-3xl px-5 pt-3 pb-7">
+        {online === false && <p role="alert">Connection lost. Reconnecting…</p>}
+        {error && <p role="alert">{error}</p>}
+        <form
+          className="rounded-3xl border border-stone-300 p-3 shadow-sm focus-within:border-stone-500"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (draft.trim() && online && !working) void action("messages");
+          }}
+        >
+          <textarea
+            className="max-h-52 w-full resize-none px-2 pt-1 outline-none [field-sizing:content]"
+            aria-label="Message"
+            rows={2}
+            placeholder={`Message ${bot.name}…`}
+            autoFocus
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                e.currentTarget.form?.requestSubmit();
+              }
+            }}
+          />
+          <div className="mt-2 flex items-center justify-between gap-2 pl-2">
+            <span className="flex min-w-0 items-center gap-2 text-[13px] text-stone-500">
+              <Icon name="terminal" />
+              <span className="truncate">
+                {provider}
+                {bot.model && " · " + bot.model}
+              </span>
+            </span>
+            {working ? (
+              <button
+                type="button"
+                className="round"
+                aria-label="Stop"
+                disabled={busy}
+                onClick={() => action("stop")}
+              >
+                <span className="size-3 rounded-xs bg-white" />
+              </button>
+            ) : (
+              <button className="round" aria-label="Send" disabled={busy || !draft.trim() || !online}>
+                <Icon name="send" />
+              </button>
+            )}
+          </div>
+        </form>
+      </div>
+    </main>
+  );
+}
+
+function App() {
+  const [data, setData] = useState<Workspace>();
+  const [error, setError] = useState("");
+  const [selected, setSelected] = useState(localStorage.getItem("bot"));
+  const [menu, setMenu] = useState(false);
+  const [editor, setEditor] = useState<Editor>();
+  const [location, setLocation] = useState("");
+  const nameInput = useRef<HTMLInputElement>(null);
+  const [query, search] = useState("");
+  const [collapsed, setCollapsed] = useState<string[]>(() =>
+    JSON.parse(localStorage.getItem("collapsed") ?? "[]"),
+  );
+  useEffect(() => {
+    api<Workspace>("bots")
+      .then(setData)
+      .catch((e) => setError(e.message));
+  }, []);
+  useEffect(() => {
+    localStorage.setItem("collapsed", JSON.stringify(collapsed));
+  }, [collapsed]);
+  if (error) return <p role="alert">{error}</p>;
+  if (!data) return null;
+  const current = data.bots.find((bot) => bot.id === selected) ?? data.bots[0];
+
+  function select(id: string) {
+    setSelected(id);
+    localStorage.setItem("bot", id);
+    setMenu(false);
+  }
+  function edit(next: Editor) {
+    setMenu(false);
+    if (next.kind === "bot") {
+      setLocation(next.location);
+      if (!current) {
+        nameInput.current?.focus();
+        return;
+      }
+    }
+    setEditor(next);
+  }
+  function save(next: Workspace, place?: string) {
+    setData(next);
+    setEditor(undefined);
+    search("");
+    const target = place ?? location;
+    const folder = next.folders.find((f) => f.id === target);
+    setLocation(folder || next.projects.some((p) => p.id === target) ? target : "");
+    if (place) setCollapsed((ids) => ids.filter((id) => id !== place && id !== folder?.projectId));
+  }
+  const cancel = () => setEditor(undefined);
+  const botForm = (
+    <BotForm
+      nameInput={nameInput}
+      data={data}
+      first={!current}
+      location={location}
+      change={setLocation}
+      cancel={cancel}
+      save={(bot) => {
+        save({ ...data, bots: [...data.bots, bot] }, bot.folderId ?? bot.projectId ?? "");
+        select(bot.id);
+      }}
+    />
+  );
+  return (
+    <div className="flex h-dvh">
+      {menu && (
+        <button
+          className="fixed inset-0 z-10 bg-black/20 md:hidden"
+          aria-label="Close menu"
+          onClick={() => setMenu(false)}
+        />
+      )}
+      <aside
+        className={`${menu ? "fixed inset-y-0 left-0 z-20 flex" : "hidden"} w-72 shrink-0 flex-col border-r border-stone-200 bg-stone-50 p-4 md:static md:flex`}
+      >
+        <div className="flex items-center justify-between px-1 py-1">
+          <Brand />
+          <button className="button px-2.5! py-2!" onClick={() => edit({ kind: "bot", location: "" })}>
+            <Icon name="add" />
+            New bot
+          </button>
+        </div>
+        <Sidebar
+          data={data}
+          selected={current?.id}
+          select={select}
+          edit={edit}
+          query={query}
+          search={search}
+          collapsed={collapsed}
+          toggle={(id) =>
+            setCollapsed((ids) => (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]))
+          }
+        />
+      </aside>
+      {current ? (
+        <Chat
+          key={current.id}
+          provider={data.provider}
+          bot={current}
+          openMenu={() => setMenu(true)}
+          move={() => edit({ kind: "move", bot: current })}
+        />
+      ) : (
+        <main className="flex flex-1 flex-col overflow-auto">
+          <button
+            className="m-5 self-start md:hidden"
+            aria-label="Show bots"
+            onClick={() => setMenu(true)}
+          >
+            <Icon name="menu" />
+          </button>
+          <div className="m-auto w-full max-w-[498px] px-6 py-10">{botForm}</div>
+        </main>
+      )}
+      {editor && (
+        <dialog
+          aria-labelledby="editor-title"
+          ref={(node) => {
+            if (node && !node.open) node.showModal();
+          }}
+          onCancel={cancel}
+          className="m-auto w-[min(92vw,460px)] rounded-3xl p-7 text-stone-900 shadow-2xl backdrop:bg-stone-950/25"
+        >
+          {editor.kind === "bot" ? (
+            botForm
+          ) : (
+            <Organize data={data} editor={editor} save={save} cancel={cancel} />
+          )}
+        </dialog>
+      )}
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<App />);
