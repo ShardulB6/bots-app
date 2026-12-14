@@ -4,7 +4,7 @@ import type { ChatBot, ChatEvent, Turn, Workspace } from "../shared/chat.ts";
 import { BotAvatar } from "./bots/BotAvatar.tsx";
 import { Icon } from "./Icon.tsx";
 import { Sidebar } from "./Sidebar.tsx";
-import { BotForm, Organize, type Editor } from "./Editor.tsx";
+import { BotForm, NotesEditor, Organize, type Editor } from "./Editor.tsx";
 import { api } from "./api.ts";
 import "./style.css";
 
@@ -79,12 +79,12 @@ function Chat({
   bot,
   provider,
   openMenu,
-  move,
+  edit,
 }: {
   bot: ChatBot;
   provider: string;
   openMenu: () => void;
-  move: () => void;
+  edit: (editor: Editor) => void;
 }) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [online, setOnline] = useState<boolean>();
@@ -124,7 +124,7 @@ function Chat({
 
   return (
     <main className="flex min-w-0 flex-1 flex-col">
-      <header className="flex items-center gap-3 border-b border-stone-200 px-5 py-4">
+      <header className="flex items-center gap-2 border-b border-stone-200 px-3 py-4 sm:gap-3 sm:px-5">
         <button aria-label="Show bots" onClick={openMenu} className="md:hidden">
           <Icon name="menu" />
         </button>
@@ -137,22 +137,32 @@ function Chat({
         </div>
         <button
           className="button"
+          aria-label="Notes"
+          title="Bot notes"
+          onClick={() => edit({ kind: "notes", bot })}
+        >
+          <Icon name="notes" />
+          <span className="hidden sm:inline">Notes</span>
+        </button>
+        <button
+          className="button"
           aria-label="Move bot"
           title="Move bot"
           disabled={working}
-          onClick={move}
+          onClick={() => edit({ kind: "move", bot })}
         >
           <Icon name="folder" />
           <span className="hidden sm:inline">Move</span>
         </button>
         <button
           className="button"
+          aria-label="New chat"
           disabled={busy || working || !turns.length || !online}
           onClick={() => action("new")}
           title="Archive this conversation and start a new one"
         >
           <Icon name="chat" />
-          New chat
+          <span className="hidden sm:inline">New chat</span>
         </button>
       </header>
       {turns.length ? (
@@ -327,7 +337,7 @@ function App() {
           provider={data.provider}
           bot={current}
           openMenu={() => setMenu(true)}
-          move={() => edit({ kind: "move", bot: current })}
+          edit={edit}
         />
       ) : (
         <main className="flex flex-1 flex-col overflow-auto">
@@ -348,10 +358,12 @@ function App() {
             if (node && !node.open) node.showModal();
           }}
           onCancel={cancel}
-          className="m-auto w-[min(92vw,460px)] rounded-3xl p-7 text-stone-900 shadow-2xl backdrop:bg-stone-950/25"
+          className={`m-auto w-[92vw] ${editor.kind === "notes" ? "max-w-xl" : "max-w-[460px]"} rounded-3xl p-7 text-stone-900 shadow-2xl backdrop:bg-stone-950/25`}
         >
           {editor.kind === "bot" ? (
             botForm
+          ) : editor.kind === "notes" ? (
+            <NotesEditor bot={editor.bot} close={cancel} />
           ) : (
             <Organize data={data} editor={editor} save={save} cancel={cancel} />
           )}

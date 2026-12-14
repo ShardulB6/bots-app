@@ -6,8 +6,10 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { resolveBotProjectId } from "../shared/bots.ts";
 import type { ChatBot, ChatEvent, Turn } from "../shared/chat.ts";
+import { botMcp, type McpRequest } from "./botMcp.ts";
 import { botPrompt } from "./botPrompt.ts";
 import type { openDb } from "./db.ts";
+import { botNotes, InvalidNotes } from "./notes.ts";
 import type { Provider } from "./providers/provider.ts";
 
 function isDirectory(path: string) {
@@ -21,14 +23,19 @@ function isDirectory(path: string) {
 const field = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 const directory = (value: string) => resolve(value.replace(/^~(?=\/|$)/, homedir()));
 
-export function createApp(db: ReturnType<typeof openDb>, provider: Provider) {
+export function createApp(
+  db: ReturnType<typeof openDb>,
+  provider: Provider,
+  notesDir: string,
+  port = 4321,
+) {
   const app = new Hono();
   const updates = new EventEmitter();
-  const running = new Map<string, AbortController>();
+  const running = new Map<string, { controller: AbortController; token: string; bot: ChatBot }>();
   let closing = false;
   function close() {
     closing = true;
-    for (const controller of running.values()) controller.abort();
+    for (const { controller } of running.values()) controller.abort();
     if (!running.size) db.close();
   }
 
@@ -148,6 +155,36 @@ export function createApp(db: ReturnType<typeof openDb>, provider: Provider) {
     return c.json(bot, 201);
   });
 
+  app.on(["GET", "POST"], "/api/bots/:id/notes", async (c) => {
+    const id = c.req.param("id");
+    if (!db.currentChat(id)) return c.json({ error: "Bot not found." }, 404);
+    const notes = botNotes(notesDir, id);
+    try {
+      if (c.req.method === "GET") return c.json({ notes: notes.read() });
+      const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+      if (body?.previous !== undefined && body.previous !== notes.read()) {
+        return c.json(
+          {
+            error: "These notes changed while you were editing. Reopen them to see the latest version.",
+          },
+          409,
+        );
+      }
+      return c.json({ notes: notes.save(body?.notes) });
+    } catch (error) {
+      return c.json({ error: (error as Error).message }, error instanceof InvalidNotes ? 400 : 500);
+    }
+  });
+
+  app.get("/api/mcp/:token", (c) => c.body(null, 405, { Allow: "POST" }));
+  app.post("/api/mcp/:token", async (c) => {
+    const message = await c.req.json<McpRequest>().catch(() => null);
+    const active = [...running.values()].find((turn) => turn.token === c.req.param("token"));
+    if (!active || active.controller.signal.aborted) return c.notFound();
+    const { bot } = active;
+    return botMcp(c, message, bot.name, botNotes(notesDir, bot.id));
+  });
+
   app.get("/api/bots/:id/events", (c) => {
     const id = c.req.param("id");
     const chat = db.currentChat(id);
@@ -175,13 +212,14 @@ export function createApp(db: ReturnType<typeof openDb>, provider: Provider) {
   });
 
   app.post("/api/bots/:id/stop", (c) => {
-    running.get(c.req.param("id"))?.abort();
+    running.get(c.req.param("id"))?.controller.abort();
     return c.body(null, 204);
   });
 
   async function reply(bot: ChatBot, chat: { id: number; sessionId: string | null }, turn: Turn) {
     const controller = new AbortController();
-    running.set(bot.id, controller);
+    const token = crypto.randomUUID();
+    running.set(bot.id, { controller, token, bot });
     updates.emit(bot.id, { turn });
     // Batch fast deltas into one SQLite write and screen update.
     let pending: NodeJS.Timeout | undefined;
@@ -191,11 +229,14 @@ export function createApp(db: ReturnType<typeof openDb>, provider: Provider) {
       updates.emit(bot.id, { turn });
     }
     try {
+      const notes = botNotes(notesDir, bot.id).read();
+      const identity = botPrompt([bot], bot.id);
       await provider.run(
         {
           cwd: bot.cwd,
           model: bot.model,
-          systemPrompt: botPrompt([bot], bot.id),
+          systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
+          mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
           sessionId: chat.sessionId,
           prompt: turn.prompt,
         },

@@ -4,6 +4,7 @@ export interface TurnRequest {
   cwd: string;
   model?: string;
   systemPrompt: string;
+  mcpUrl: string;
   prompt: string;
   sessionId: string | null;
 }

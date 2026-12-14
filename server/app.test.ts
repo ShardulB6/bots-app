@@ -1,11 +1,12 @@
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import type { BotFolder } from "../shared/bots.ts";
+import { MAX_BOT_NOTES_CHARS, type BotFolder } from "../shared/bots.ts";
 import type { ChatBot, ChatEvent, Project, Workspace } from "../shared/chat.ts";
 import { createApp } from "./app.ts";
+import { BOT_NOTES_TOOL } from "./botPrompt.ts";
 import { openDb } from "./db.ts";
 import { fake } from "./providers/fake.ts";
 
@@ -23,7 +24,8 @@ function tempDirectory() {
 function start(filename = ":memory:") {
   const db = openDb(filename);
   const run = vi.fn(fake.run);
-  const { app, close } = createApp(db, { ...fake, run });
+  const notesDir = join(filename === ":memory:" ? tempDirectory() : dirname(filename), "notes");
+  const { app, close } = createApp(db, { ...fake, run }, notesDir);
   cleanup.push(close);
   const request = (path: string, data = {}) =>
     app.request("/api/" + path, {
@@ -54,7 +56,7 @@ function start(filename = ":memory:") {
       return JSON.parse(value!.slice("data: ".length)) as ChatEvent;
     };
   }
-  return { app, db, run, create, post, request, add, subscribe, close };
+  return { app, db, run, create, post, request, add, subscribe, close, notesDir };
 }
 
 it("streams text and tool calls, then restores history and resumes after a restart", async () => {
@@ -83,6 +85,12 @@ it("streams text and tool calls, then restores history and resumes after a resta
   });
   const chat = first.db.currentChat(bot.id)!;
   expect(chat.sessionId).toBeTruthy();
+  const expired = await first.app.request(first.run.mock.calls[0][0].mcpUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 }),
+  });
+  expect(expired.status).toBe(404);
   first.close();
 
   const second = start(filename);
@@ -236,4 +244,93 @@ it("rejects invalid directories, duplicate paths, and invalid bot locations", as
   expect((await post("", { name: "X", projectId: project.id, folderId: "wrong" })).status).toBe(400);
   expect((await post("", { name: "X", folderId: 42 })).status).toBe(400);
   expect(db.bots()).toEqual([]);
+});
+
+it("keeps a bot's Markdown across new chats, moves and restarts, and sends it only to that bot", async () => {
+  const dir = tempDirectory();
+  const filename = join(dir, "bots.sqlite");
+  const first = start(filename);
+  const bot = await first.create();
+  const other = await first.create();
+  const path = `/${bot.id}/notes`;
+  const notes = "# Review\n\n- Run tests  \n- Preserve indentation\n";
+  expect(await (await first.app.request("/api/bots" + path)).json()).toEqual({ notes: "" });
+  expect((await first.post(path, { notes })).status).toBe(200);
+  expect(readFileSync(join(first.notesDir, bot.id + ".md"), "utf8")).toBe(notes);
+  const project = await first.add<Project>("projects", { cwd: dir });
+  await first.post(`/${bot.id}/location`, { projectId: project.id });
+  await first.post(`/${bot.id}/new`);
+  first.close();
+
+  const second = start(filename);
+  expect(await (await second.app.request("/api/bots" + path)).json()).toEqual({ notes });
+  expect(await (await second.app.request(`/api/bots/${other.id}/notes`)).json()).toEqual({ notes: "" });
+  await second.post(`/${bot.id}/messages`, { prompt: "Review" });
+  await second.post(`/${other.id}/messages`, { prompt: "Review" });
+  expect(second.run.mock.calls[0][0].systemPrompt).toContain(notes);
+  expect(second.run.mock.calls[1][0].systemPrompt).not.toContain(notes);
+});
+
+it("validates editor writes, protects newer edits, and clears the file on empty notes", async () => {
+  const { app, post, create, notesDir } = start();
+  const path = `/${(await create()).id}/notes`;
+  const notes = "x".repeat(MAX_BOT_NOTES_CHARS);
+  expect((await post("/missing/notes", { notes })).status).toBe(404);
+  expect((await post(path, { notes })).status).toBe(200);
+  expect((await post(path, { notes: notes + "x" })).status).toBe(400);
+  expect((await post(path, { notes: null })).status).toBe(400);
+  expect((await post(path, {})).status).toBe(400);
+  expect((await post(path, { notes: "", previous: "stale" })).status).toBe(409);
+  expect(await (await app.request("/api/bots" + path)).json()).toEqual({ notes });
+  expect((await post(path, { notes: "", previous: notes })).status).toBe(200);
+  expect(readdirSync(notesDir)).toEqual([]);
+});
+
+it("exposes only bot_notes to the active turn and refreshes notes on resume", async () => {
+  const { app, run, create, post, db } = start();
+  const bot = await create();
+  const other = await create();
+  const path = `/${bot.id}`;
+  await post(path + "/notes", { notes: "Before" });
+  await post(path + "/messages", { prompt: "Remember this for later" });
+  const { mcpUrl } = run.mock.calls[0][0];
+  const rpc = (method: string, params = {}, id: number | null = 1) =>
+    app.request(mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: id ?? undefined, method, params }),
+    });
+  const call = async (args: object) =>
+    (await rpc("tools/call", { name: "bot_notes", arguments: args })).json();
+  expect(await (await rpc("initialize", { protocolVersion: "2025-06-18" })).json()).toMatchObject({
+    id: 1,
+    result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } },
+  });
+  expect((await rpc("notifications/initialized", {}, null)).status).toBe(202);
+  expect(await (await rpc("tools/list")).json()).toMatchObject({ result: { tools: [BOT_NOTES_TOOL] } });
+  const response = (notes: string) => ({
+    result: { content: [{ type: "text", text: JSON.stringify({ bot: bot.name, notes }) }] },
+  });
+  expect(await call({})).toMatchObject(response("Before"));
+  expect(await call({ notes: "" })).toMatchObject(response(""));
+  expect(await call({ notes: "# After" })).toMatchObject(response("# After"));
+  expect(await call({ notes: "overwrite", botId: other.id })).toMatchObject({ error: { code: -32602 } });
+  expect(await call({ notes: null })).toMatchObject({ error: { code: -32602 } });
+  expect(await call({ notes: "x".repeat(MAX_BOT_NOTES_CHARS + 1) })).toMatchObject({
+    result: { isError: true },
+  });
+  expect(await call({})).toMatchObject(response("# After"));
+  expect(await (await app.request(`/api/bots/${other.id}/notes`)).json()).toEqual({ notes: "" });
+  expect(await (await app.request("/api/bots" + path + "/notes")).json()).toEqual({ notes: "# After" });
+
+  const chat = db.currentChat(bot.id)!;
+  await post(path + "/stop");
+  await vi.waitFor(() => expect(db.history(chat.id)[0].status).toBe("stopped"));
+  await post(path + "/messages", { prompt: "Continue" });
+  const next = run.mock.calls[1][0];
+  expect(next.sessionId).toBe(chat.sessionId);
+  expect(next.systemPrompt).toContain("# After");
+  expect(next.systemPrompt).not.toContain("Before");
+  expect(next.mcpUrl).not.toBe(mcpUrl);
+  expect((await rpc("tools/list")).status).toBe(404);
 });

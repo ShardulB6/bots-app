@@ -27,7 +27,12 @@ export default defineConfig({
         mkdirSync("data", { recursive: true });
         const testing = process.env.BOTS_FAKE === "1";
         const db = openDb(testing ? "data/fake.sqlite" : "data/bots.sqlite");
-        const { app, close } = createApp(db, testing ? fake : claude);
+        const { app, close } = createApp(
+          db,
+          testing ? fake : claude,
+          testing ? "data/fake-notes" : "data/notes",
+          server.config.server.port,
+        );
         const handle = getRequestListener(app.fetch);
         server.middlewares.use((req, res, next) =>
           req.url?.startsWith("/api/") ? handle(req, res) : next(),

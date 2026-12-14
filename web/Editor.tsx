@@ -1,12 +1,13 @@
-import { useState, type FormEvent } from "react";
-import type { BotFolder } from "../shared/bots.ts";
+import { useEffect, useState, type FormEvent } from "react";
+import { MAX_BOT_NOTES_CHARS, type BotFolder } from "../shared/bots.ts";
 import type { ChatBot, Project, Workspace } from "../shared/chat.ts";
 import { api } from "./api.ts";
-import { Sprite } from "./bots/BotAvatar.tsx";
+import { BotAvatar, Sprite } from "./bots/BotAvatar.tsx";
 import { Icon } from "./Icon.tsx";
 
 export type Editor =
   | { kind: "bot"; location: string }
+  | { kind: "notes"; bot: ChatBot }
   | { kind: "move"; bot: ChatBot }
   | { kind: "project"; item?: Project }
   | { kind: "folder"; project: Project; item?: BotFolder };
@@ -149,6 +150,87 @@ export function BotForm({
   );
 }
 
+export function NotesEditor({ bot, close }: { bot: ChatBot; close: () => void }) {
+  const path = `bots/${bot.id}/notes`;
+  const [saved, setSaved] = useState<string>();
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    api<{ notes: string }>(path)
+      .then(({ notes }) => {
+        setSaved(notes);
+        setDraft(notes);
+      })
+      .catch((e) => setError(e.message));
+  }, [path]);
+
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (saving || saved === undefined || saved === draft) return;
+    setSaving(true);
+    try {
+      await api(path, { notes: draft, previous: saved });
+      close();
+    } catch (e) {
+      setError((e as Error).message);
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <div className="flex items-center gap-3">
+        <BotAvatar bot={bot} className="size-9" />
+        <h2 id="editor-title" className="dialog-title">
+          {bot.name}’s notes
+        </h2>
+      </div>
+      <p className="mt-3 text-sm leading-5 text-stone-500">
+        You and this bot can edit these notes. They carry over to new chats.
+      </p>
+      <label className="mt-5 block">
+        Markdown
+        <span className="float-right tabular-nums">
+          {draft.length.toLocaleString("en-US")} / {MAX_BOT_NOTES_CHARS.toLocaleString("en-US")}
+        </span>
+        <textarea
+          aria-label="Bot notes"
+          className="max-h-[55dvh] font-mono text-sm! leading-6"
+          rows={12}
+          autoFocus
+          placeholder={saved === undefined ? "Loading notes…" : "What should this bot remember?"}
+          maxLength={MAX_BOT_NOTES_CHARS}
+          readOnly={saved === undefined || saving}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+      </label>
+      {error && (
+        <p role="alert" className="mt-3">
+          {error}
+        </p>
+      )}
+      <div className="mt-5 flex items-center justify-end gap-3">
+        <button
+          type="button"
+          className="mr-auto text-sm text-stone-600 enabled:hover:underline"
+          disabled={!draft || saving}
+          onClick={() => setDraft("")}
+        >
+          Clear
+        </button>
+        <button type="button" className="button" onClick={close}>
+          Cancel
+        </button>
+        <button className="button primary" disabled={saving || saved === undefined || saved === draft}>
+          {saving ? "Saving…" : "Save notes"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
 export function Organize({
   data,
   editor,
@@ -156,7 +238,7 @@ export function Organize({
   cancel,
 }: {
   data: Workspace;
-  editor: Exclude<Editor, { kind: "bot" }>;
+  editor: Exclude<Editor, { kind: "bot" | "notes" }>;
   save: (data: Workspace, location?: string) => void;
   cancel: () => void;
 }) {

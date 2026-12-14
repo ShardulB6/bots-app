@@ -50,7 +50,7 @@ export function claudeStream(emit: (event: ProviderEvent) => void) {
 export const claude: Provider = {
   id: "claude",
   name: "Claude Code",
-  async run({ prompt, systemPrompt, cwd, sessionId, model }, emit, signal) {
+  async run({ prompt, systemPrompt, mcpUrl, cwd, sessionId, model }, emit, signal) {
     const args = [
       "-p",
       "--verbose",
@@ -59,6 +59,13 @@ export const claude: Provider = {
       "--include-partial-messages",
       "--append-system-prompt",
       systemPrompt,
+      // Refresh saved notes even when resuming an existing conversation.
+      "--system-prompt-snapshot",
+      "off",
+      "--mcp-config",
+      JSON.stringify({ mcpServers: { bots: { type: "http", url: mcpUrl } } }),
+      "--allowedTools",
+      "mcp__bots__bot_notes",
     ];
     if (model) args.push("--model", model);
     if (sessionId) args.push("--resume", sessionId);
