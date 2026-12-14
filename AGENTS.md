@@ -18,6 +18,33 @@ we're not.
 - Never call a model API directly and never ask for an API key. Each CLI uses its own login.
 - For tests, use the fake provider in `server/providers/fake.ts` so nothing spends tokens.
 
+## Carried over from the old version
+
+These files came from the old T3 Code fork and already work (tests pass). Build on them; don't rewrite them:
+
+- `shared/bots.ts` — the `Bot` and `BotFolder` types, where a bot runs, who leads a group chat.
+- `server/botPrompt.ts` — the system-prompt text and the `bot_notes` / `bot_message` tool wording.
+  This wording was tuned against real models; change it only when asked.
+- `web/bots/sprites.ts`, `web/bots/BotAvatar.tsx`, `web/lib/visibleAnimation.ts` — the animated avatars.
+- `web/market/mcpServerForm.ts` (+ test) — the add/edit MCP server form logic and Executor preset.
+
+## The old version, for reference
+
+The old fork is at `~/work/proj/t3code`, on its `origin/main` branch (GitHub: ShardulB6/bots).
+Read it with `git -C ~/work/proj/t3code show origin/main:<path>`, never by checking out
+or editing anything there. Use it to see how a feature behaved, then build the simple version
+here. Do not copy its architecture (Effect, event sourcing, contracts packages, i18n).
+
+| Feature                 | Where it lived in the old fork                                          |
+| ----------------------- | ----------------------------------------------------------------------- |
+| Bot sidebar tree        | `apps/web/src/components/sidebar/SidebarBotList.tsx`                    |
+| Bot settings            | `apps/web/src/components/settings/BotsSettings.tsx`                     |
+| Market page             | `apps/web/src/components/market/MarketPage.tsx`, `McpServerDialog.tsx`  |
+| Bot notes storage       | `apps/server/src/orchestration-v2/BotMemory.ts`                         |
+| Bot tools (MCP)         | `apps/server/src/mcp/toolkits/bot/handlers.ts`                          |
+| Persistent chat tabs    | commit `29f064e985` (`git -C ~/work/proj/t3code show 29f064e985`)       |
+| Claude / Codex adapters | `apps/server/src/provider/` (look at how they spawn and parse the CLIs) |
+
 ## Run
 
 - `pnpm dev` starts the server and Vite together at http://localhost:4321.
