@@ -6,6 +6,9 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { resolveBotProjectId, resolveSpeakingBot, type Bot } from "../shared/bots.ts";
 import { groupCandidates, type ChatBot, type ChatEvent } from "../shared/chat.ts";
+import { marketServer, serversFor } from "../shared/market.ts";
+import type { McpServerDraft } from "../web/market/mcpServerForm.ts";
+import { BOT_SPRITES } from "../web/bots/sprites.ts";
 import { botMcp, type McpRequest } from "./botMcp.ts";
 import { botPrompt } from "./botPrompt.ts";
 import type { openDb } from "./db.ts";
@@ -65,6 +68,33 @@ export function createApp(
       providers: providers().map(({ id, name, command }) => ({ id, name, command })),
     }),
   );
+
+  app.get("/api/market", (c) => c.json(db.servers()));
+  app.post("/api/market", async (c) => {
+    const body = await c.req
+      .json<{ draft: McpServerDraft; previous?: string; botIds: string[] | null }>()
+      .catch(() => null);
+    if (!body) return c.json({ error: "Invalid server settings." }, 400);
+    const servers = db.servers();
+    const previous = servers.find((s) => s.name === body.previous);
+    if (body.previous && !previous) return c.json({ error: "Server not found." }, 404);
+    const taken = new Set(servers.filter((s) => s !== previous).map((s) => s.name));
+    const server = marketServer(body.draft, previous, taken, body.botIds, db.bots());
+    if (typeof server === "string") return c.json({ error: server }, 400);
+    db.saveServer(server, previous?.name);
+    return c.json(server, previous ? 200 : 201);
+  });
+  app.post("/api/market/:name/:action{enabled|remove}", async (c) => {
+    const body = await c.req.json<{ enabled: boolean }>().catch(() => null);
+    const server = db.servers().find((s) => s.name === c.req.param("name"));
+    if (!server) return c.json({ error: "Server not found." }, 404);
+    if (c.req.param("action") === "remove") db.removeServer(server.name);
+    else {
+      if (typeof body?.enabled !== "boolean") return c.json({ error: "Select on or off." }, 400);
+      db.saveServer({ ...server, enabled: body.enabled });
+    }
+    return c.body(null, 204);
+  });
 
   app.get("/api/providers/:id/status", async (c) => {
     const provider = providers().find((p) => p.id === c.req.param("id"));
@@ -205,6 +235,16 @@ export function createApp(
     return c.body(null, 204);
   });
 
+  app.post("/api/bots/:id/avatar", async (c) => {
+    const body = await c.req.json<{ avatar: string | null }>().catch(() => null);
+    const bot = db.bots().find((bot) => bot.id === c.req.param("id"));
+    if (!bot || bot.members) return c.json({ error: "Choose an individual bot." }, 400);
+    if (!body || (body.avatar !== null && !BOT_SPRITES.some((s) => s.name === body?.avatar)))
+      return c.json({ error: "Choose an avatar." }, 400);
+    db.setAvatar(bot.id, body.avatar);
+    return c.body(null, 204);
+  });
+
   app.post("/api/bots", async (c) => {
     const body = await c.req.json<Record<string, unknown>>().catch(() => null);
     const name = field(body?.name);
@@ -230,7 +270,11 @@ export function createApp(
     const provider =
       lead?.provider ?? (body.provider === undefined ? builtins[0].id : field(body.provider));
     if (!providers().some((p) => p.id === provider)) return c.json({ error: "Choose a provider." }, 400);
+    const avatar = members ? undefined : field(body.avatar) || undefined;
+    if (avatar && !BOT_SPRITES.some((s) => s.name === avatar))
+      return c.json({ error: "Choose an avatar." }, 400);
     const bot: ChatBot = {
+      avatar,
       id: crypto.randomUUID(),
       name,
       ...place,
@@ -291,6 +335,21 @@ export function createApp(
     });
   });
 
+  // One small stream for all background avatars, regardless of the number of tabs.
+  app.get("/api/activity", (c) =>
+    streamSSE(c, async (stream) => {
+      const send = () => stream.writeSSE({ data: JSON.stringify([...running.keys()]) });
+      await new Promise<void>((resolve) => {
+        updates.on("activity", send);
+        stream.onAbort(() => {
+          updates.off("activity", send);
+          resolve();
+        });
+        void send();
+      });
+    }),
+  );
+
   app.get("/api/bots/:id/events", (c) => {
     const id = c.req.param("id");
     const chat = db.currentChat(id);
@@ -336,6 +395,7 @@ export function createApp(
     const controller = new AbortController();
     const token = crypto.randomUUID();
     running.set(bot.id, { controller, token, bot, speaker });
+    updates.emit("activity");
     updates.emit(bot.id, { turn });
     // Batch fast deltas into one SQLite write and screen update.
     let pending: NodeJS.Timeout | undefined;
@@ -353,6 +413,7 @@ export function createApp(
           cwd: bot.cwd,
           model: speaker.model,
           systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
+          mcpServers: serversFor(db.servers(), bot.id, speaker.id),
           mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
           sessionId: chat.sessionId,
           history: () => db.history(chat.id, true).slice(0, -1),
@@ -381,6 +442,7 @@ export function createApp(
         delete turn.error;
       }
       running.delete(bot.id);
+      updates.emit("activity");
       clearTimeout(pending);
       flush();
       if (closing && !running.size) db.close();

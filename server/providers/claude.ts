@@ -92,7 +92,7 @@ export const claude: Provider = {
         .filter((id: string) => id !== "default") ?? [];
     return { state: "ready", detail: "Signed in", models };
   },
-  async run({ prompt, systemPrompt, mcpUrl, cwd, sessionId, model }, emit, signal) {
+  async run({ prompt, systemPrompt, mcpUrl, mcpServers, cwd, sessionId, model }, emit, signal) {
     const args = [
       "-p",
       "--verbose",
@@ -105,7 +105,7 @@ export const claude: Provider = {
       "--system-prompt-snapshot",
       "off",
       "--mcp-config",
-      JSON.stringify({ mcpServers: { bots: { type: "http", url: mcpUrl } } }),
+      JSON.stringify({ mcpServers: { ...mcpServers, bots: { type: "http", url: mcpUrl } } }),
       "--allowedTools",
       "mcp__bots__bot_notes",
       "mcp__bots__bot_message",

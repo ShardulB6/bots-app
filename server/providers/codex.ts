@@ -50,6 +50,17 @@ export function codexStream(emit: (event: ProviderEvent) => void) {
   };
 }
 
+// Each -c override is a TOML inline table, scoped to this exec process.
+function table(values: Record<string, string>) {
+  return (
+    "{" +
+    Object.entries(values)
+      .map(([key, value]) => JSON.stringify(key) + "=" + JSON.stringify(value))
+      .join(",") +
+    "}"
+  );
+}
+
 export const codex: Provider = {
   id: "codex",
   name: "Codex",
@@ -74,7 +85,7 @@ export const codex: Provider = {
       models: catalog.filter((m) => m.visibility === "list").map((m) => m.slug),
     };
   },
-  async run({ cwd, prompt, model, sessionId, systemPrompt, mcpUrl }, emit, signal) {
+  async run({ cwd, prompt, model, sessionId, systemPrompt, mcpUrl, mcpServers }, emit, signal) {
     const args = ["exec"];
     if (sessionId) args.push("resume");
     args.push(
@@ -85,6 +96,13 @@ export const codex: Provider = {
       "-c",
       `mcp_servers.bots.url=${JSON.stringify(mcpUrl)}`,
     );
+    for (const [name, t] of Object.entries(mcpServers ?? {})) {
+      const fields =
+        t.type === "http"
+          ? `url=${JSON.stringify(t.url)},http_headers=${table(t.headers)}`
+          : `command=${JSON.stringify(t.command)},args=${JSON.stringify(t.args)},env=${table(t.env)}`;
+      args.push("-c", `mcp_servers.${name}={${fields}}`);
+    }
     if (model) args.push("--model", model);
     if (sessionId) args.push(sessionId);
     args.push("-");

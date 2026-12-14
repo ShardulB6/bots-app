@@ -112,3 +112,29 @@ it("checks login and models without opening a session when ACP advertises both m
   expect(await provider.check()).toEqual({ state: "ready", detail: "Signed in", models: ["mini"] });
   expect(calls().map((c) => c.method)).toEqual(["initialize", "auth/status", "session/options"]);
 });
+
+it("passes the built-in tools and both Market transports on a new ACP session", async () => {
+  const { provider, request, calls } = fixture("load");
+  await provider.run(
+    {
+      ...request,
+      sessionId: null,
+      mcpServers: {
+        docs: { type: "http", url: "http://localhost:4313/mcp", headers: { "X-Test": "hi" } },
+        local: { type: "stdio", command: "node", args: ["a b"], env: { MODE: "test" } },
+      },
+    },
+    () => {},
+    new AbortController().signal,
+  );
+  expect(calls()[1].params.mcpServers).toEqual([
+    { name: "bots", type: "http", url: request.mcpUrl, headers: [] },
+    {
+      name: "docs",
+      type: "http",
+      url: "http://localhost:4313/mcp",
+      headers: [{ name: "X-Test", value: "hi" }],
+    },
+    { name: "local", command: "node", args: ["a b"], env: [{ name: "MODE", value: "test" }] },
+  ]);
+});

@@ -8,6 +8,7 @@ import type { Editor } from "./Editor.tsx";
 export function Sidebar({
   data,
   selected,
+  running,
   select,
   edit,
   query,
@@ -17,6 +18,7 @@ export function Sidebar({
 }: {
   data: Workspace;
   selected?: string;
+  running: string[];
   select: (id: string) => void;
   edit: (editor: Editor) => void;
   query: string;
@@ -42,7 +44,12 @@ export function Sidebar({
         }}
         title={bot.name}
       >
-        <BotAvatar bot={bot} members={groupMembers(bots, bot)} className="size-6" />
+        <BotAvatar
+          working={running.includes(bot.id)}
+          bot={bot}
+          members={groupMembers(bots, bot)}
+          className="size-6"
+        />
         <span className="truncate">{bot.name}</span>
         {bot.members && (
           <span className="ml-auto text-xs text-stone-500" aria-label="Group chat">

@@ -1,3 +1,4 @@
+import type { MarketServer } from "../shared/market.ts";
 import Database from "better-sqlite3";
 import type { BotFolder } from "../shared/bots.ts";
 import type { ChatBot, Project, Turn } from "../shared/chat.ts";
@@ -7,6 +8,9 @@ export function openDb(filename: string) {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
   db.exec(`
+    CREATE TABLE IF NOT EXISTS mcpServers (
+      name TEXT PRIMARY KEY, config TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS agents (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, command TEXT NOT NULL
     );
@@ -43,6 +47,9 @@ export function openDb(filename: string) {
     )();
   }
 
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('bots') WHERE name = 'avatar'").get()) {
+    db.exec("ALTER TABLE bots ADD COLUMN avatar TEXT");
+  }
   if (!db.prepare("SELECT 1 FROM pragma_table_info('bots') WHERE name = 'members'").get()) {
     db.exec("ALTER TABLE bots ADD COLUMN members TEXT");
   }
@@ -70,6 +77,22 @@ export function openDb(filename: string) {
 
   return {
     close: () => db.close(),
+    servers: () =>
+      db
+        .prepare<[], { config: string }>("SELECT config FROM mcpServers ORDER BY name")
+        .all()
+        .map((row) => JSON.parse(row.config) as MarketServer),
+    saveServer: db.transaction((server: MarketServer, previous?: string) => {
+      if (previous && previous !== server.name)
+        db.prepare("DELETE FROM mcpServers WHERE name = ?").run(previous);
+      db.prepare("INSERT OR REPLACE INTO mcpServers (name, config) VALUES (?, ?)").run(
+        server.name,
+        JSON.stringify(server),
+      );
+    }),
+    removeServer(name: string) {
+      db.prepare("DELETE FROM mcpServers WHERE name = ?").run(name);
+    },
     agents: () =>
       db
         .prepare<[], { id: string; name: string; command: string }>(
@@ -127,16 +150,18 @@ export function openDb(filename: string) {
         .all()
         .map((bot) => ({
           ...bot,
+          avatar: bot.avatar ?? undefined,
           members: bot.members ? JSON.parse(bot.members) : undefined,
           projectId: bot.projectId ?? undefined,
           folderId: bot.folderId ?? undefined,
         })),
     createBot: db.transaction((bot: ChatBot) => {
       db.prepare(
-        `INSERT INTO bots (id, name, role, model, provider, cwd, projectId, folderId, members)
-        VALUES (@id, @name, @role, @model, @provider, @cwd, @projectId, @folderId, @members)`,
+        `INSERT INTO bots (id, name, role, model, provider, cwd, projectId, folderId, members, avatar)
+        VALUES (@id, @name, @role, @model, @provider, @cwd, @projectId, @folderId, @members, @avatar)`,
       ).run({
         ...bot,
+        avatar: bot.avatar ?? null,
         members: bot.members ? JSON.stringify(bot.members) : null,
         model: bot.model ?? "",
         projectId: bot.projectId ?? null,
@@ -144,6 +169,9 @@ export function openDb(filename: string) {
       });
       newChat(bot.id);
     }),
+    setAvatar(id: string, avatar: string | null) {
+      db.prepare("UPDATE bots SET avatar = ? WHERE id = ?").run(avatar, id);
+    },
     changeProvider: db.transaction((ids: string[], provider: string, model: string, reset: boolean) => {
       for (const id of ids) {
         db.prepare("UPDATE bots SET provider = ?, model = ? WHERE id = ?").run(provider, model, id);

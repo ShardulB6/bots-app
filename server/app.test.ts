@@ -1,3 +1,4 @@
+import { executorDraft } from "../web/market/mcpServerForm.ts";
 import Database from "better-sqlite3";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -385,6 +386,14 @@ it("restores the selected lead, keeps a separate group session, and delegates in
     model: "ignored",
     cwd: tempDirectory(),
   });
+  for (const [name, botIds] of Object.entries({
+    global: null,
+    personal: [lead.id],
+    team: [group.id],
+    worker: [member.id],
+  })) {
+    await initial.add("market", { draft: { ...executorDraft("cli"), name }, botIds });
+  }
   await initial.post(`/${lead.id}/notes`, { notes: "Team conventions" });
   await initial.post(`/${member.id}/notes`, { notes: "Private to Scout" });
   initial.db.setSession(initial.db.currentChat(lead.id)!.id, "lead-solo");
@@ -407,6 +416,8 @@ it("restores the selected lead, keeps a separate group session, and delegates in
   await vi.waitFor(() => expect(history(group.id)[0].status).toBe("done"));
   const [[leader]] = run.mock.calls;
   const [[worker]] = other.mock.calls;
+  expect(Object.keys(leader.mcpServers!)).toEqual(["global", "personal", "team"]);
+  expect(Object.keys(worker.mcpServers!)).toEqual(["global", "worker"]);
   expect(leader).toMatchObject({
     model: lead.model,
     cwd: group.cwd,
@@ -534,4 +545,86 @@ it("switches a lead and its groups together without passing old session IDs to a
   expect(other.mock.calls[0][0].history?.()).toEqual([]);
   expect((await post(change, { provider: "fake" })).status).toBe(409);
   await post("/" + group.id + "/stop");
+});
+
+it("saves avatar changes and the automatic choice across restarts", async () => {
+  const file = join(tempDirectory(), "bots.db");
+  const first = start(file);
+  const bot = await first.add<ChatBot>("bots", { name: "Scout", avatar: "Glim" });
+  const path = `/${bot.id}/avatar`;
+  expect(first.db.bots()[0].avatar).toBe("Glim");
+  expect((await first.post(path, { avatar: "unknown" })).status).toBe(400);
+  expect((await first.post(path, { avatar: "Bean" })).status).toBe(204);
+  first.close();
+  const second = start(file);
+  expect(second.db.bots()[0].avatar).toBe("Bean");
+  expect((await second.post(path, { avatar: null })).status).toBe(204);
+  expect(second.db.bots()[0].avatar).toBeUndefined();
+});
+
+it("validates Market drafts and preserves disabled status on edit and restart", async () => {
+  const file = join(tempDirectory(), "bots.db");
+  const { request, db, close } = start(file);
+  const draft = {
+    ...executorDraft("cli"),
+    name: "local",
+    commandLine: 'node "path with spaces" --flag',
+    variables: [{ name: "MODE", value: "test" }],
+  };
+  for (const name of ["bots", "Bad", "a.b", ""]) {
+    expect((await request("market", { draft: { ...draft, name }, botIds: null })).status).toBe(400);
+  }
+  for (const body of [
+    { draft, botIds: [] },
+    { draft, botIds: ["bad"] },
+    { draft: {}, botIds: null },
+    { draft: { ...executorDraft("app"), url: "http://?" }, botIds: null },
+  ])
+    expect((await request("market", body)).status).toBe(400);
+  expect((await request("market", { draft, botIds: null })).status).toBe(201);
+  expect((await request("market", { draft, botIds: null })).status).toBe(400);
+  expect(db.servers()[0].transport).toEqual({
+    type: "stdio",
+    command: "node",
+    args: ["path with spaces", "--flag"],
+    env: { MODE: "test" },
+  });
+  await request("market/local/enabled", { enabled: false });
+  const edited = await request("market", {
+    draft: executorDraft("app"),
+    previous: "local",
+    botIds: null,
+  });
+  expect(edited.status).toBe(200);
+  close();
+  const second = start(file);
+  expect(await (await second.app.request("/api/market")).json()).toEqual([
+    {
+      name: "executor",
+      botIds: null,
+      enabled: false,
+      transport: { type: "http", url: "http://127.0.0.1:4312/mcp", headers: {} },
+    },
+  ]);
+  expect((await second.request("market/executor/remove")).status).toBe(204);
+  expect(second.db.servers()).toEqual([]);
+});
+
+it("updates the available servers between turns of the same chat", async () => {
+  const { create, post, request, run, db } = start();
+  const bot = await create();
+  const turn = async () => {
+    run.mockImplementationOnce(async (_, emit) => emit({ type: "session", id: "saved" }));
+    await post(`/${bot.id}/messages`, { prompt: "hi" });
+    return run.mock.calls.at(-1)![0];
+  };
+  expect((await turn()).mcpServers).toEqual({});
+  await request("market", { draft: executorDraft("cli"), botIds: null });
+  expect(await turn()).toMatchObject({
+    sessionId: "saved",
+    mcpServers: { executor: { command: "executor" } },
+  });
+  await request("market/executor/enabled", { enabled: false });
+  expect((await turn()).mcpServers).toEqual({});
+  expect(db.history(db.currentChat(bot.id)!.id)).toHaveLength(3);
 });

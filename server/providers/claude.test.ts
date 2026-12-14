@@ -23,6 +23,10 @@ it("resumes the saved session and sends the message on stdin", async () => {
       sessionId: "saved",
       systemPrompt: "You are Atlas.",
       mcpUrl: "http://127.0.0.1:4321/api/mcp/turn",
+      mcpServers: {
+        docs: { type: "http", url: "http://localhost:4313/mcp", headers: { "X-Test": "hi" } },
+        local: { type: "stdio", command: "node", args: ["a b"], env: { MODE: "test" } },
+      },
       prompt: "--help\nHello",
     },
     emit,
@@ -42,7 +46,11 @@ it("resumes the saved session and sends the message on stdin", async () => {
       "off",
       "--mcp-config",
       JSON.stringify({
-        mcpServers: { bots: { type: "http", url: "http://127.0.0.1:4321/api/mcp/turn" } },
+        mcpServers: {
+          docs: { type: "http", url: "http://localhost:4313/mcp", headers: { "X-Test": "hi" } },
+          local: { type: "stdio", command: "node", args: ["a b"], env: { MODE: "test" } },
+          bots: { type: "http", url: "http://127.0.0.1:4321/api/mcp/turn" },
+        },
       }),
       "--allowedTools",
       "mcp__bots__bot_notes",

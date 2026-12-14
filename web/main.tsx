@@ -9,6 +9,10 @@ import {
 } from "../shared/chat.ts";
 import { BotAvatar } from "./bots/BotAvatar.tsx";
 import { Icon } from "./Icon.tsx";
+import { AvatarEditor } from "./bots/AvatarPicker.tsx";
+import { ChatTabs } from "./ChatTabs.tsx";
+import { openTab, closeTab, restoreTabs, type Tabs } from "./tabs.ts";
+import { Market } from "./market/Market.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 import { BotForm, NotesEditor, Organize, type Editor } from "./Editor.tsx";
 import { Providers, ChangeProvider } from "./Providers.tsx";
@@ -96,19 +100,24 @@ function Chat({
   bot,
   members,
   providers,
-  openMenu,
+  drafts,
   edit,
 }: {
   bot: ChatBot;
   members: ChatBot[];
   providers: Workspace["providers"];
-  openMenu: () => void;
+  drafts: Map<string, string>;
   edit: (editor: Editor) => void;
 }) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [online, setOnline] = useState<boolean>();
   const [error, setError] = useState("");
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => drafts.get(bot.id) ?? "");
+  function writeDraft(value: string) {
+    if (value) drafts.set(bot.id, value);
+    else drafts.delete(bot.id);
+    setDraft(value);
+  }
   const [busy, setBusy] = useState(false);
   const working = turns.at(-1)?.status === "running";
   const speaker = members[0] ?? bot;
@@ -137,7 +146,7 @@ function Chat({
     setError("");
     try {
       await api(path + "/" + route, route === "messages" ? { prompt: draft } : {});
-      if (route === "messages") setDraft((value) => (value === draft ? "" : value));
+      if (route === "messages" && drafts.get(bot.id) === draft) writeDraft("");
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -148,10 +157,21 @@ function Chat({
   return (
     <main className="flex min-w-0 flex-1 flex-col">
       <header className="flex items-center gap-2 border-b border-stone-200 px-3 py-4 sm:gap-3 sm:px-5">
-        <button aria-label="Show bots" onClick={openMenu} className="md:hidden">
-          <Icon name="menu" />
-        </button>
-        <BotAvatar bot={bot} members={members} />
+        {bot.members ? (
+          <BotAvatar bot={bot} members={members} working={working} />
+        ) : (
+          <button
+            aria-label="Change avatar"
+            title="Change avatar"
+            className="relative rounded-lg p-1 hover:bg-stone-100"
+            onClick={() => edit({ kind: "avatar", bot })}
+          >
+            <BotAvatar bot={bot} working={working} />
+            <span className="absolute -right-1 -bottom-0.5 rounded-full bg-white p-0.5 text-stone-500 [&_svg]:size-3!">
+              <Icon name="pencil" />
+            </span>
+          </button>
+        )}
         <div className="min-w-0 flex-1">
           <h1 className="truncate font-semibold">{bot.name}</h1>
           {participants && (
@@ -163,7 +183,6 @@ function Chat({
             {bot.cwd}
           </p>
         </div>
-        <ProvidersButton open={() => edit({ kind: "providers" })} />
         <button
           className="button"
           aria-label="Notes"
@@ -226,7 +245,7 @@ function Chat({
             placeholder={`Message ${bot.name}…`}
             autoFocus
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => writeDraft(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
@@ -274,7 +293,10 @@ function Chat({
 function App() {
   const [data, setData] = useState<Workspace>();
   const [error, setError] = useState("");
-  const [selected, setSelected] = useState(localStorage.getItem("bot"));
+  const [tabs, setTabs] = useState<Tabs>({ ids: [], active: null });
+  const [market, setMarket] = useState(false);
+  const [running, setRunning] = useState<string[]>([]);
+  const [drafts] = useState(() => new Map<string, string>());
   const [menu, setMenu] = useState(false);
   const [editor, setEditor] = useState<Editor>();
   const [location, setLocation] = useState("");
@@ -285,18 +307,34 @@ function App() {
   );
   useEffect(() => {
     api<Workspace>("bots")
-      .then(setData)
+      .then((workspace) => {
+        setTabs(
+          restoreTabs(sessionStorage.getItem("tabs"), workspace.bots, localStorage.getItem("bot")),
+        );
+        setData(workspace);
+      })
       .catch((e) => setError(e.message));
   }, []);
   useEffect(() => {
     localStorage.setItem("collapsed", JSON.stringify(collapsed));
   }, [collapsed]);
+  useEffect(() => {
+    if (data) sessionStorage.setItem("tabs", JSON.stringify(tabs));
+  }, [data, tabs]);
+  useEffect(() => {
+    const source = new EventSource("/api/activity");
+    source.onmessage = (e) => setRunning(JSON.parse(e.data));
+    source.onerror = () => setRunning([]);
+    return () => source.close();
+  }, []);
   if (error) return <p role="alert">{error}</p>;
   if (!data) return null;
-  const current = data.bots.find((bot) => bot.id === selected) ?? data.bots[0];
+  const current = data.bots.find((bot) => bot.id === tabs.active);
+  const first = !data.bots.length;
 
   function select(id: string) {
-    setSelected(id);
+    setMarket(false);
+    setTabs((prev) => openTab(prev, id));
     localStorage.setItem("bot", id);
     setMenu(false);
   }
@@ -304,8 +342,9 @@ function App() {
     setMenu(false);
     if (next.kind === "bot") {
       setLocation(next.location);
-      if (!current) {
-        nameInput.current?.focus();
+      if (first) {
+        setMarket(false);
+        requestAnimationFrame(() => nameInput.current?.focus());
         return;
       }
     }
@@ -325,7 +364,7 @@ function App() {
     <BotForm
       nameInput={nameInput}
       data={data}
-      first={!current}
+      first={first}
       group={editor?.kind === "bot" && !!editor.group}
       location={location}
       change={setLocation}
@@ -350,13 +389,17 @@ function App() {
       >
         <div className="flex items-center justify-between px-1 py-1">
           <Brand />
-          {current && (
+          {!first && (
             <button
               className="icon-button ml-auto mr-2"
               aria-label="New group chat"
               title="New group chat"
               onClick={() =>
-                edit({ kind: "bot", group: true, location: current.folderId ?? current.projectId ?? "" })
+                edit({
+                  kind: "bot",
+                  group: true,
+                  location: current?.folderId ?? current?.projectId ?? "",
+                })
               }
             >
               <Icon name="group" />
@@ -369,7 +412,8 @@ function App() {
         </div>
         <Sidebar
           data={data}
-          selected={current?.id}
+          selected={market ? undefined : current?.id}
+          running={running}
           select={select}
           edit={edit}
           query={query}
@@ -380,28 +424,63 @@ function App() {
           }
         />
       </aside>
-      {current ? (
-        <Chat
-          key={current.id}
-          providers={data.providers}
-          bot={current}
-          members={groupMembers(data.bots, current)}
-          openMenu={() => setMenu(true)}
-          edit={edit}
-        />
-      ) : (
-        <main className="flex flex-1 flex-col overflow-auto">
-          <div className="m-5 flex items-center justify-between">
-            <button className="md:hidden" aria-label="Show bots" onClick={() => setMenu(true)}>
-              <Icon name="menu" />
-            </button>
-            <div className="ml-auto">
-              <ProvidersButton open={() => edit({ kind: "providers" })} />
-            </div>
-          </div>
-          <div className="m-auto w-full max-w-[498px] px-6 py-10">{botForm}</div>
-        </main>
-      )}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-13 shrink-0 items-center gap-2 border-b border-stone-200 bg-stone-50 pr-3">
+          <button className="ml-3 md:hidden" aria-label="Show bots" onClick={() => setMenu(true)}>
+            <Icon name="menu" />
+          </button>
+          <ChatTabs
+            tabs={tabs}
+            bots={data.bots}
+            running={running}
+            market={market}
+            select={select}
+            close={(id) => setTabs((prev) => closeTab(prev, id))}
+          />
+          <button
+            className="button py-2! aria-pressed:bg-stone-200"
+            aria-label="Market"
+            aria-pressed={market}
+            title="Market"
+            onClick={() => setMarket(!market)}
+          >
+            <Icon name="market" />
+            <span className="hidden sm:inline">Market</span>
+          </button>
+          <ProvidersButton open={() => edit({ kind: "providers" })} />
+        </header>
+        {market && <Market bots={data.bots} done={() => setMarket(false)} />}
+        <div className={market ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
+          {current ? (
+            <Chat
+              key={current.id}
+              providers={data.providers}
+              bot={current}
+              members={groupMembers(data.bots, current)}
+              drafts={drafts}
+              edit={edit}
+            />
+          ) : first ? (
+            <main className="flex flex-1 flex-col overflow-auto">
+              <div className="m-auto w-full max-w-[498px] px-6 py-8">{botForm}</div>
+            </main>
+          ) : (
+            <main className="m-auto p-8 text-center">
+              <h2 className="text-xl font-semibold">No open chats</h2>
+              <p className="mt-2 text-sm text-stone-500">
+                Select a bot in the sidebar to reopen its chat.
+              </p>
+              <button
+                className="button mx-auto mt-5"
+                onClick={() => edit({ kind: "bot", location: "" })}
+              >
+                <Icon name="add" />
+                New bot
+              </button>
+            </main>
+          )}
+        </div>
+      </div>
       {editor && (
         <dialog
           aria-labelledby="editor-title"
@@ -413,6 +492,14 @@ function App() {
         >
           {editor.kind === "bot" ? (
             botForm
+          ) : editor.kind === "avatar" ? (
+            <AvatarEditor
+              bot={editor.bot}
+              cancel={cancel}
+              save={(updated) =>
+                save({ ...data, bots: data.bots.map((b) => (b.id === updated.id ? updated : b)) })
+              }
+            />
           ) : editor.kind === "providers" ? (
             <Providers data={data} save={setData} cancel={cancel} />
           ) : editor.kind === "provider" ? (

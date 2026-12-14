@@ -1,3 +1,4 @@
+import type { TurnServers } from "../../shared/market.ts";
 import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Part, ProviderInfo, ProviderStatus, Turn } from "../../shared/chat.ts";
@@ -7,6 +8,7 @@ export interface TurnRequest {
   model?: string;
   systemPrompt: string;
   mcpUrl: string;
+  mcpServers?: TurnServers;
   prompt: string;
   sessionId: string | null;
   history?: () => Turn[];

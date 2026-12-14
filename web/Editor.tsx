@@ -3,12 +3,14 @@ import { MAX_BOT_NOTES_CHARS, type BotFolder } from "../shared/bots.ts";
 import { groupCandidates, type ChatBot, type Project, type Workspace } from "../shared/chat.ts";
 import { api } from "./api.ts";
 import { BotAvatar, Sprite } from "./bots/BotAvatar.tsx";
+import { AvatarPicker } from "./bots/AvatarPicker.tsx";
 import { ProviderFields } from "./Providers.tsx";
 import { Icon } from "./Icon.tsx";
 
 export type Editor =
   | { kind: "bot"; location: string; group?: boolean }
   | { kind: "providers" }
+  | { kind: "avatar"; bot: ChatBot }
   | { kind: "provider"; bot: ChatBot }
   | { kind: "notes"; bot: ChatBot }
   | { kind: "move"; bot: ChatBot }
@@ -144,6 +146,7 @@ export function BotForm({
             autoComplete="off"
           />
         </label>
+        {!group && <AvatarPicker />}
         <label>
           {group ? "Purpose" : "Role"} <span>Optional</span>
           <textarea
@@ -301,7 +304,7 @@ export function Organize({
   cancel,
 }: {
   data: Workspace;
-  editor: Exclude<Editor, { kind: "bot" | "notes" | "provider" | "providers" }>;
+  editor: Exclude<Editor, { kind: "bot" | "notes" | "provider" | "providers" | "avatar" }>;
   save: (data: Workspace, location?: string) => void;
   cancel: () => void;
 }) {

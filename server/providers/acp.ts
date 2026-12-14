@@ -12,17 +12,27 @@ import {
   type SessionConfigOption,
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/unstable";
+import type { TurnServers } from "../../shared/market.ts";
 import type { ProviderInfo, ProviderStatus } from "../../shared/chat.ts";
 import type { Provider, ProviderEvent, TurnRequest } from "./provider.ts";
 
-function mcpServer(url: string, http?: boolean): McpServer {
-  if (http) return { type: "http", name: "bots", url, headers: [] };
-  return {
-    name: "bots",
-    command: process.execPath,
-    args: ["--experimental-strip-types", resolve("server/mcpStdio.ts"), url],
-    env: [],
+function mcpServers(turn: TurnRequest, http?: boolean): McpServer[] {
+  const pairs = (record: Record<string, string>) =>
+    Object.entries(record).map(([name, value]) => ({ name, value }));
+  const servers: TurnServers = {
+    bots: { type: "http", url: turn.mcpUrl, headers: {} },
+    ...turn.mcpServers,
   };
+  return Object.entries(servers).map(([name, t]): McpServer => {
+    if (t.type === "stdio") return { name, command: t.command, args: t.args, env: pairs(t.env) };
+    if (http) return { type: "http", name, url: t.url, headers: pairs(t.headers) };
+    return {
+      name,
+      command: process.execPath,
+      args: ["--experimental-strip-types", resolve("server/mcpStdio.ts"), t.url],
+      env: [{ name: "BOTS_MCP_HEADERS", value: JSON.stringify(t.headers) }],
+    };
+  });
 }
 
 function modelMenu(session: {
@@ -118,7 +128,7 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
       }
       const params: NewSessionRequest = {
         cwd,
-        mcpServers: turn ? [mcpServer(turn.mcpUrl, caps?.mcpCapabilities?.http)] : [],
+        mcpServers: turn ? mcpServers(turn, caps?.mcpCapabilities?.http) : [],
         systemPrompt:
           turn && sessions?.systemPrompt
             ? { mode: "append", content: [{ type: "text", text: turn.systemPrompt }] }
