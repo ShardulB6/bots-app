@@ -71,5 +71,6 @@ when I ask for it.
 4. Group chats + `bot_message` tool.
 5. Codex adapter, then the ACP adapter, and the Providers screen.
 6. Tabs, avatars, Market page.
+7. Bot settings — edit names and roles, and delete bots or groups while keeping their chats archived.
 
 Each milestone should be usable on its own before starting the next.

@@ -10,6 +10,7 @@ import { Icon } from "./Icon.tsx";
 export type Editor =
   | { kind: "bot"; location: string; group?: boolean }
   | { kind: "providers" }
+  | { kind: "settings"; bot: ChatBot }
   | { kind: "avatar"; bot: ChatBot }
   | { kind: "provider"; bot: ChatBot }
   | { kind: "notes"; bot: ChatBot }
@@ -304,7 +305,7 @@ export function Organize({
   cancel,
 }: {
   data: Workspace;
-  editor: Exclude<Editor, { kind: "bot" | "notes" | "provider" | "providers" | "avatar" }>;
+  editor: Exclude<Editor, { kind: "bot" | "notes" | "provider" | "providers" | "avatar" | "settings" }>;
   save: (data: Workspace, location?: string) => void;
   cancel: () => void;
 }) {

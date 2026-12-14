@@ -377,7 +377,7 @@ export function Market({ bots, done }: { bots: ChatBot[]; done: () => void }) {
                     {t.type === "http" ? t.url : t.command}
                   </p>
                   <p className="mt-2 truncate text-sm text-stone-600" title={names}>
-                    {names ?? "All bots"}
+                    {names === "" ? "No bots selected" : (names ?? "All bots")}
                   </p>
                 </div>
                 <button
@@ -392,7 +392,10 @@ export function Market({ bots, done }: { bots: ChatBot[]; done: () => void }) {
                   role="switch"
                   aria-label={`Enable ${server.name}`}
                   aria-checked={server.enabled}
-                  disabled={pending}
+                  disabled={pending || server.botIds?.length === 0}
+                  title={
+                    server.botIds?.length === 0 ? "Edit this server to choose bots first" : undefined
+                  }
                   className="flex h-6 w-11 shrink-0 items-center rounded-full bg-stone-300 px-1 aria-checked:bg-emerald-700"
                   onClick={() => toggle(server)}
                 >

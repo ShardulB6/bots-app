@@ -628,3 +628,131 @@ it("updates the available servers between turns of the same chat", async () => {
   expect((await turn()).mcpServers).toEqual({});
   expect(db.history(db.currentChat(bot.id)!.id)).toHaveLength(3);
 });
+
+it("edits names and roles without changing identity, notes or the ongoing session", async () => {
+  const file = join(tempDirectory(), "settings.sqlite");
+  const first = start(file);
+  const bot = await first.create();
+  const group = await first.add<ChatBot>("bots", { name: "Team", members: [bot.id] });
+  const path = "/" + bot.id + "/settings";
+  const chat = first.db.currentChat(bot.id)!;
+  first.db.setSession(chat.id, "session");
+  await first.post("/" + bot.id + "/notes", { notes: "Keep this" });
+  for (const bad of [
+    { name: "  ", role: "ok" },
+    { name: "Atlas", role: 5 },
+  ])
+    expect((await first.post(path, bad)).status).toBe(400);
+  expect(first.db.bots()[0]).toEqual(bot);
+  const result = await first.post(path, {
+    name: "  Sage  ",
+    role: "  editor  ",
+    provider: "other",
+    members: ["oops"],
+  });
+  expect(await result.json()).toEqual({ ...bot, name: "Sage", role: "editor" });
+  await first.post("/" + group.id + "/settings", { name: "Writers", role: "release notes" });
+  first.close();
+  const { post, db, run } = start(file);
+  expect(db.bots()[1]).toEqual({ ...group, name: "Writers", role: "release notes" });
+  run.mockImplementation(async () => {});
+  await post("/" + bot.id + "/messages", { prompt: "first" });
+  expect(run.mock.calls[0][0]).toMatchObject({
+    sessionId: "session",
+    systemPrompt: expect.stringContaining("You are Sage, the user's editor"),
+  });
+  expect(run.mock.calls[0][0].systemPrompt).toContain("Keep this");
+  await post("/" + group.id + "/messages", { prompt: "second" });
+  expect(run.mock.calls[1][0].systemPrompt).toContain(
+    'Sage, the user\'s editor, leading the "Writers" group chat about release notes',
+  );
+  await post(path, { name: "Sage", role: " " });
+  expect(db.bots()[0].role).toBe("");
+});
+
+it("archives current and earlier chats on deletion and keeps them out of active routes after restart", async () => {
+  const file = join(tempDirectory(), "archive.sqlite");
+  const first = start(file);
+  const bot = await first.create();
+  const path = "/" + bot.id;
+  const earlier = first.db.currentChat(bot.id)!;
+  const old = first.db.start(earlier.id, "Earlier");
+  first.db.save({ ...old, status: "done" });
+  await first.post(path + "/new");
+  const latest = first.db.currentChat(bot.id)!;
+  first.db.setSession(latest.id, "preserve");
+  const recent = first.db.start(latest.id, "Latest");
+  first.db.save({ ...recent, status: "done", parts: [{ type: "text", text: "Reply" }] });
+  expect(await (await first.post(path + "/remove")).json()).toEqual([]);
+  first.close();
+  const { db, app, post } = start(file);
+  expect(db.bots()).toEqual([]);
+  expect(db.currentChat(bot.id)).toBeUndefined();
+  expect(db.history(earlier.id)[0].prompt).toBe("Earlier");
+  expect(db.history(latest.id)[0]).toMatchObject({ prompt: "Latest", parts: [{ text: "Reply" }] });
+  for (const suffix of ["/notes", "/events"])
+    expect((await app.request("/api/bots" + path + suffix)).status).toBe(404);
+  for (const suffix of ["/new", "/remove", "/messages", "/settings"])
+    expect((await post(path + suffix, { prompt: "Hello", name: "Bad", role: "" })).status).toBe(404);
+  const again = await post("", { name: "Atlas" });
+  const created = (await again.json()) as ChatBot;
+  expect(created.id).not.toBe(bot.id);
+  expect(db.history(db.currentChat(created.id)!.id)).toEqual([]);
+});
+
+it("promotes a remaining lead, archives empty groups and narrows Market access", async () => {
+  const { db, create, post, request, add, other } = start();
+  const lead = await create();
+  const scout = await add<ChatBot>("bots", { name: "Scout", provider: "other", model: "small" });
+  const crew = await add<ChatBot>("bots", { name: "Crew", members: [lead.id, scout.id] });
+  const solo = await add<ChatBot>("bots", { name: "Solo", members: [lead.id] });
+  const team = await add<ChatBot>("bots", { name: "Team", members: [scout.id, lead.id] });
+  const crewChat = db.currentChat(crew.id)!;
+  const turn = db.start(crewChat.id, "Before");
+  db.save({ ...turn, status: "done" });
+  db.setSession(crewChat.id, "old-lead");
+  db.setSession(db.currentChat(team.id)!.id, "same-lead");
+  await add("market", { draft: executorDraft("cli"), botIds: [lead.id, solo.id] });
+  await add("market", {
+    draft: { ...executorDraft("cli"), name: "shared" },
+    botIds: [crew.id, lead.id],
+  });
+  await post("/" + lead.id + "/remove");
+  expect(db.bots()).toEqual([
+    scout,
+    { ...crew, members: [scout.id], provider: "other", model: "small" },
+    { ...team, members: [scout.id] },
+  ]);
+  expect(db.currentChat(solo.id)).toBeUndefined();
+  expect(db.currentChat(crew.id)?.sessionId).toBeNull();
+  expect(db.history(crewChat.id)).toHaveLength(1);
+  expect(db.currentChat(team.id)?.sessionId).toBe("same-lead");
+  expect(db.servers()).toMatchObject([
+    { enabled: false, botIds: [] },
+    { enabled: true, botIds: [crew.id] },
+  ]);
+  expect((await request("market/executor/enabled", { enabled: true })).status).toBe(400);
+  other.mockImplementation(async () => {});
+  await post("/" + crew.id + "/messages", { prompt: "After" });
+  const [requestToScout] = other.mock.calls[0];
+  expect(requestToScout.systemPrompt).toContain("You are Scout");
+  expect(requestToScout.history?.()).toEqual([]);
+  expect(Object.keys(requestToScout.mcpServers!)).toEqual(["shared"]);
+  await post("/" + crew.id + "/remove");
+  expect(db.bots().map((b) => b.id)).toEqual([scout.id, team.id]);
+  expect(db.currentChat(scout.id)).toBeDefined();
+});
+
+it("refuses deletion while a bot or affected group is replying", async () => {
+  const { db, create, post, add } = start();
+  const bot = await create();
+  const group = await add<ChatBot>("bots", { name: "Busy", members: [bot.id] });
+  for (const id of [bot.id, group.id]) {
+    await post("/" + id + "/messages", { prompt: "Working" });
+    expect((await post("/" + bot.id + "/remove")).status).toBe(409);
+    expect(db.bots()).toEqual([bot, group]);
+    await post("/" + id + "/stop");
+    await vi.waitFor(() => expect(db.history(db.currentChat(id)!.id)[0].status).toBe("stopped"));
+  }
+  expect((await post("/" + bot.id + "/remove")).status).toBe(200);
+});

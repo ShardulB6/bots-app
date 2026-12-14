@@ -9,6 +9,7 @@ import {
 } from "../shared/chat.ts";
 import { BotAvatar } from "./bots/BotAvatar.tsx";
 import { Icon } from "./Icon.tsx";
+import { BotSettings } from "./bots/BotSettings.tsx";
 import { AvatarEditor } from "./bots/AvatarPicker.tsx";
 import { ChatTabs } from "./ChatTabs.tsx";
 import { openTab, closeTab, restoreTabs, type Tabs } from "./tabs.ts";
@@ -185,6 +186,15 @@ function Chat({
         </div>
         <button
           className="button"
+          aria-label={bot.members ? "Group settings" : "Bot settings"}
+          title={bot.members ? "Group settings" : "Bot settings"}
+          onClick={() => edit({ kind: "settings", bot })}
+        >
+          <Icon name="settings" />
+          <span className="hidden lg:inline">Settings</span>
+        </button>
+        <button
+          className="button"
           aria-label="Notes"
           title={members.length ? `Shared with ${speaker.name}, the group lead` : "Bot notes"}
           onClick={() => edit({ kind: "notes", bot: speaker })}
@@ -359,6 +369,18 @@ function App() {
     setLocation(folder || next.projects.some((p) => p.id === target) ? target : "");
     if (place) setCollapsed((ids) => ids.filter((id) => id !== place && id !== folder?.projectId));
   }
+  const saveBots = (bots: ChatBot[]) => {
+    const ids = new Set(bots.map((b) => b.id));
+    const removed = data.bots.filter((b) => !ids.has(b.id));
+    if (removed.length) {
+      const next = removed.reduce((state, bot) => closeTab(state, bot.id), tabs);
+      setTabs(next);
+      for (const bot of removed) drafts.delete(bot.id);
+      if (next.active) localStorage.setItem("bot", next.active);
+      else localStorage.removeItem("bot");
+    }
+    save({ ...data, bots });
+  };
   const cancel = () => setEditor(undefined);
   const botForm = (
     <BotForm
@@ -492,6 +514,8 @@ function App() {
         >
           {editor.kind === "bot" ? (
             botForm
+          ) : editor.kind === "settings" ? (
+            <BotSettings bot={editor.bot} bots={data.bots} cancel={cancel} save={saveBots} />
           ) : editor.kind === "avatar" ? (
             <AvatarEditor
               bot={editor.bot}

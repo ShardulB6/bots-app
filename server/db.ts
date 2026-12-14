@@ -1,7 +1,7 @@
 import type { MarketServer } from "../shared/market.ts";
 import Database from "better-sqlite3";
 import type { BotFolder } from "../shared/bots.ts";
-import type { ChatBot, Project, Turn } from "../shared/chat.ts";
+import type { botRemoval, ChatBot, Project, Turn } from "../shared/chat.ts";
 
 export function openDb(filename: string) {
   const db = new Database(filename);
@@ -47,6 +47,9 @@ export function openDb(filename: string) {
     )();
   }
 
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('bots') WHERE name = 'archived'").get()) {
+    db.exec("ALTER TABLE bots ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
+  }
   if (!db.prepare("SELECT 1 FROM pragma_table_info('bots') WHERE name = 'avatar'").get()) {
     db.exec("ALTER TABLE bots ADD COLUMN avatar TEXT");
   }
@@ -75,21 +78,24 @@ export function openDb(filename: string) {
     return { id: Number(lastInsertRowid), sessionId: null };
   }
 
+  const servers = () =>
+    db
+      .prepare<[], { config: string }>("SELECT config FROM mcpServers ORDER BY name")
+      .all()
+      .map((row) => JSON.parse(row.config) as MarketServer);
+  const saveServer = db.transaction((server: MarketServer, previous?: string) => {
+    if (previous && previous !== server.name)
+      db.prepare("DELETE FROM mcpServers WHERE name = ?").run(previous);
+    db.prepare("INSERT OR REPLACE INTO mcpServers (name, config) VALUES (?, ?)").run(
+      server.name,
+      JSON.stringify(server),
+    );
+  });
+
   return {
     close: () => db.close(),
-    servers: () =>
-      db
-        .prepare<[], { config: string }>("SELECT config FROM mcpServers ORDER BY name")
-        .all()
-        .map((row) => JSON.parse(row.config) as MarketServer),
-    saveServer: db.transaction((server: MarketServer, previous?: string) => {
-      if (previous && previous !== server.name)
-        db.prepare("DELETE FROM mcpServers WHERE name = ?").run(previous);
-      db.prepare("INSERT OR REPLACE INTO mcpServers (name, config) VALUES (?, ?)").run(
-        server.name,
-        JSON.stringify(server),
-      );
-    }),
+    servers,
+    saveServer,
     removeServer(name: string) {
       db.prepare("DELETE FROM mcpServers WHERE name = ?").run(name);
     },
@@ -103,7 +109,7 @@ export function openDb(filename: string) {
     saveAgent: db.transaction((id: string, name: string, command: string[], reset: boolean) => {
       if (reset) {
         for (const bot of db
-          .prepare<[string], { id: string }>("SELECT id FROM bots WHERE provider = ?")
+          .prepare<[string], { id: string }>("SELECT id FROM bots WHERE provider = ? AND archived = 0")
           .all(id)) {
           resetSession(bot.id);
         }
@@ -145,7 +151,8 @@ export function openDb(filename: string) {
     bots: () =>
       db
         .prepare<[], Omit<ChatBot, "members"> & { members: string | null }>(
-          "SELECT * FROM bots ORDER BY rowid",
+          `SELECT id, name, role, model, provider, cwd, projectId, folderId, members, avatar
+           FROM bots WHERE archived = 0 ORDER BY rowid`,
         )
         .all()
         .map((bot) => ({
@@ -169,6 +176,29 @@ export function openDb(filename: string) {
       });
       newChat(bot.id);
     }),
+    updateBot(id: string, name: string, role: string) {
+      db.prepare("UPDATE bots SET name = ?, role = ? WHERE id = ?").run(name, role, id);
+    },
+    archiveBots: db.transaction(({ archived, groups }: ReturnType<typeof botRemoval>) => {
+      // Retain the bot records and every chat, including their saved CLI session IDs.
+      const removed = new Set(archived.map((bot) => bot.id));
+      for (const id of removed) db.prepare("UPDATE bots SET archived = 1 WHERE id = ?").run(id);
+      for (const { group, members, lead } of groups) {
+        db.prepare("UPDATE bots SET members = ?, provider = ?, model = ? WHERE id = ?").run(
+          JSON.stringify(members),
+          lead.provider,
+          lead.model ?? "",
+          group.id,
+        );
+        if (group.members?.[0] !== lead.id) resetSession(group.id);
+      }
+      for (const server of servers()) {
+        if (!server.botIds?.some((id) => removed.has(id))) continue;
+        const botIds = server.botIds.filter((id) => !removed.has(id));
+        // An empty selection must never turn into access for all bots.
+        saveServer({ ...server, botIds, enabled: server.enabled && botIds.length > 0 });
+      }
+    }),
     setAvatar(id: string, avatar: string | null) {
       db.prepare("UPDATE bots SET avatar = ? WHERE id = ?").run(avatar, id);
     },
@@ -189,10 +219,10 @@ export function openDb(filename: string) {
     newChat,
     currentChat(botId: string) {
       return db
-        .prepare<
-          [string],
-          { id: number; sessionId: string | null }
-        >("SELECT id, sessionId FROM chats WHERE botId = ? ORDER BY id DESC LIMIT 1")
+        .prepare<[string], { id: number; sessionId: string | null }>(
+          `SELECT chats.id, chats.sessionId FROM chats JOIN bots ON chats.botId = bots.id
+        WHERE bots.id = ? AND bots.archived = 0 ORDER BY chats.id DESC LIMIT 1`,
+        )
         .get(botId);
     },
     setSession(chatId: number, sessionId: string) {

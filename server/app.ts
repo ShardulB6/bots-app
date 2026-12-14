@@ -5,7 +5,7 @@ import { basename, resolve } from "node:path";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { resolveBotProjectId, resolveSpeakingBot, type Bot } from "../shared/bots.ts";
-import { groupCandidates, type ChatBot, type ChatEvent } from "../shared/chat.ts";
+import { botRemoval, groupCandidates, type ChatBot, type ChatEvent } from "../shared/chat.ts";
 import { marketServer, serversFor } from "../shared/market.ts";
 import type { McpServerDraft } from "../web/market/mcpServerForm.ts";
 import { BOT_SPRITES } from "../web/bots/sprites.ts";
@@ -91,6 +91,8 @@ export function createApp(
     if (c.req.param("action") === "remove") db.removeServer(server.name);
     else {
       if (typeof body?.enabled !== "boolean") return c.json({ error: "Select on or off." }, 400);
+      if (body.enabled && server.botIds?.length === 0)
+        return c.json({ error: "Choose which bots can use this server first." }, 400);
       db.saveServer({ ...server, enabled: body.enabled });
     }
     return c.body(null, 204);
@@ -200,6 +202,32 @@ export function createApp(
     if (!isDirectory(cwd)) return { error: "Choose an existing working folder." };
     return { projectId, folderId, cwd };
   }
+
+  app.post("/api/bots/:id/settings", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const bot = db.bots().find((b) => b.id === c.req.param("id"));
+    if (!bot) return c.json({ error: "Bot not found." }, 404);
+    const name = field(body?.name);
+    if (!name) return c.json({ error: bot.members ? "Enter a group name." : "Enter a bot name." }, 400);
+    if (typeof body?.role !== "string") return c.json({ error: "Invalid role." }, 400);
+    const role = body.role.trim();
+    db.updateBot(bot.id, name, role);
+    return c.json({ ...bot, name, role });
+  });
+
+  app.post("/api/bots/:id/remove", (c) => {
+    const bots = db.bots();
+    const bot = bots.find((b) => b.id === c.req.param("id"));
+    if (!bot) return c.json({ error: "Bot not found." }, 404);
+    const removal = botRemoval(bots, bot);
+    const busy = [...removal.archived, ...removal.groups.map((g) => g.group)].find((b) =>
+      running.has(b.id),
+    );
+    if (busy)
+      return c.json({ error: `Stop the reply in ${busy.name} before deleting ${bot.name}.` }, 409);
+    db.archiveBots(removal);
+    return c.json(db.bots());
+  });
 
   app.post("/api/bots/:id/location", async (c) => {
     const body = await c.req.json<Record<string, unknown>>().catch(() => null);

@@ -40,6 +40,19 @@ export function groupMembers(bots: ChatBot[], group: ChatBot): ChatBot[] {
   );
 }
 
+// Preview the same membership changes in the confirmation dialog that the server applies.
+export function botRemoval(bots: ChatBot[], bot: ChatBot) {
+  const archived = [bot];
+  const groups: { group: ChatBot; members: string[]; lead: ChatBot }[] = [];
+  for (const group of bots) {
+    if (!group.members?.includes(bot.id)) continue;
+    const remaining = groupMembers(bots, group).filter((member) => member.id !== bot.id);
+    if (!remaining.length) archived.push(group);
+    else groups.push({ group, members: remaining.map((member) => member.id), lead: remaining[0] });
+  }
+  return { archived, groups };
+}
+
 export type Part = { type: "text"; text: string } | { type: "tool"; name: string; input: unknown };
 
 export interface Turn {
