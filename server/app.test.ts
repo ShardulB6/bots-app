@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { MAX_BOT_NOTES_CHARS, type BotFolder } from "../shared/bots.ts";
 import type { ChatBot, ChatEvent, Project, Workspace } from "../shared/chat.ts";
 import { createApp } from "./app.ts";
-import { BOT_NOTES_TOOL } from "./botPrompt.ts";
+import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL } from "./botPrompt.ts";
 import { openDb } from "./db.ts";
 import { fake } from "./providers/fake.ts";
 
@@ -286,7 +286,7 @@ it("validates editor writes, protects newer edits, and clears the file on empty 
   expect(readdirSync(notesDir)).toEqual([]);
 });
 
-it("exposes only bot_notes to the active turn and refreshes notes on resume", async () => {
+it("exposes the bot tools to the active turn and refreshes notes on resume", async () => {
   const { app, run, create, post, db } = start();
   const bot = await create();
   const other = await create();
@@ -307,7 +307,9 @@ it("exposes only bot_notes to the active turn and refreshes notes on resume", as
     result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } },
   });
   expect((await rpc("notifications/initialized", {}, null)).status).toBe(202);
-  expect(await (await rpc("tools/list")).json()).toMatchObject({ result: { tools: [BOT_NOTES_TOOL] } });
+  expect(await (await rpc("tools/list")).json()).toMatchObject({
+    result: { tools: [BOT_NOTES_TOOL, BOT_MESSAGE_TOOL] },
+  });
   const response = (notes: string) => ({
     result: { content: [{ type: "text", text: JSON.stringify({ bot: bot.name, notes }) }] },
   });
@@ -333,4 +335,148 @@ it("exposes only bot_notes to the active turn and refreshes notes on resume", as
   expect(next.systemPrompt).not.toContain("Before");
   expect(next.mcpUrl).not.toBe(mcpUrl);
   expect((await rpc("tools/list")).status).toBe(404);
+});
+
+async function callTool(
+  app: ReturnType<typeof start>["app"],
+  url: string,
+  args: object,
+  name = "bot_message",
+) {
+  const res = await app.request(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as {
+    error?: { code: number };
+    result: { content: { text: string }[]; isError?: boolean };
+  };
+}
+
+it("restores the selected lead, keeps a separate group session, and delegates into the member's chat", async () => {
+  const filename = join(tempDirectory(), "bots.sqlite");
+  const initial = start(filename);
+  const member = await initial.add<ChatBot>("bots", {
+    name: "Scout",
+    model: "worker",
+    cwd: tempDirectory(),
+  });
+  const lead = await initial.create();
+  const group = await initial.add<ChatBot>("bots", {
+    name: "Crew",
+    members: [lead.id, member.id],
+    role: "the launch",
+    model: "ignored",
+    cwd: tempDirectory(),
+  });
+  await initial.post(`/${lead.id}/notes`, { notes: "Team conventions" });
+  await initial.post(`/${member.id}/notes`, { notes: "Private to Scout" });
+  initial.db.setSession(initial.db.currentChat(lead.id)!.id, "lead-solo");
+  initial.db.setSession(initial.db.currentChat(member.id)!.id, "scout-session");
+  initial.close();
+
+  const { db, app, post, run, subscribe } = start(filename);
+  expect(db.bots().at(-1)).toEqual(group);
+  const history = (id: string) => db.history(db.currentChat(id)!.id);
+  const read = await subscribe(member.id);
+  await read();
+  run.mockImplementationOnce(async (request, emit) => {
+    emit({ type: "session", id: "crew-session" });
+    const { result } = await callTool(app, request.mcpUrl, { bot: " sCoUt ", message: "Review" });
+    const answer = JSON.parse(result.content[0].text);
+    emit({ type: "text", text: `${answer.bot} says ${answer.reply}` });
+  });
+  expect((await post(`/${group.id}/messages`, { prompt: "Prepare" })).status).toBe(202);
+  expect(await read()).toMatchObject({ turn: { prompt: "Review", sender: "Crew", status: "running" } });
+  await vi.waitFor(() => expect(history(group.id)[0].status).toBe("done"));
+  const [[leader], [worker]] = run.mock.calls;
+  expect(leader).toMatchObject({
+    model: lead.model,
+    cwd: group.cwd,
+    sessionId: null,
+    prompt: "Prepare",
+  });
+  expect(leader.systemPrompt).toContain(
+    'Atlas, the user\'s reviewer, leading the "Crew" group chat about the launch with Scout',
+  );
+  expect(leader.systemPrompt).toContain("Team conventions");
+  expect(leader.systemPrompt).not.toContain("Private to Scout");
+  expect(worker).toMatchObject({ model: "worker", cwd: member.cwd, sessionId: "scout-session" });
+  expect(worker.systemPrompt).toContain("Private to Scout");
+  expect(worker.systemPrompt).toContain("Crew");
+  expect(history(group.id)[0].parts).toEqual([
+    { type: "text", text: "Scout says Checking…\n\nEcho: Review" },
+  ]);
+  expect(history(member.id)[0]).toMatchObject({ sender: "Crew", prompt: "Review", status: "done" });
+  expect(history(lead.id)).toEqual([]);
+  expect(db.currentChat(lead.id)?.sessionId).toBe("lead-solo");
+  expect(db.currentChat(group.id)?.sessionId).toBe("crew-session");
+});
+
+it("messages a group by name, shares the lead's notes, and reports cycles and stopped turns", async () => {
+  const { app, add, create, run, post } = start();
+  const caller = await add<ChatBot>("bots", { name: "Bridge" });
+  const lead = await create();
+  const group = await add<ChatBot>("bots", { name: "Crew", members: [lead.id, caller.id] });
+  await post(`/${caller.id}/messages`, { prompt: "Wait for the team's report" });
+  const origin = run.mock.calls[0][0].mcpUrl;
+  const pending = callTool(app, origin, { bot: "Crew", message: "Report" });
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+  const active = run.mock.calls[1][0];
+  expect(active.systemPrompt).toContain('leading the "Crew"');
+  const cycle = await callTool(app, active.mcpUrl, { bot: "Bridge", message: "Ask again" });
+  expect(cycle.result).toMatchObject({
+    isError: true,
+    content: [{ text: "Bridge is already replying." }],
+  });
+  await callTool(app, active.mcpUrl, { notes: "Remember this" }, "bot_notes");
+  for (const id of [lead.id, group.id]) {
+    expect(await (await app.request(`/api/bots/${id}/notes`)).json()).toEqual({
+      notes: "Remember this",
+    });
+  }
+  await post(`/${group.id}/stop`);
+  expect((await pending).result.isError).toBe(true);
+  expect(run.mock.calls[0][2].aborted).toBe(false);
+});
+
+it("rejects empty, duplicate, unknown, nested, and other-project group members", async () => {
+  const { post, add, create } = start();
+  const lead = await create();
+  const group = await add<ChatBot>("bots", { name: "Crew", members: [lead.id] });
+  const project = await add<Project>("projects", { cwd: "." });
+  for (const members of [[], [lead.id, lead.id], ["missing"], [group.id], "bad", [null]]) {
+    expect((await post("", { name: "Invalid", members })).status).toBe(400);
+  }
+  expect((await post("", { name: "Invalid", projectId: project.id, members: [lead.id] })).status).toBe(
+    400,
+  );
+});
+
+it("rejects bad tool arguments, self-messages and ambiguous targets without spawning another turn", async () => {
+  const { app, create, add, run, post } = start();
+  const bot = await add<ChatBot>("bots", { name: "Sender" });
+  await create();
+  await create();
+  await post(`/${bot.id}/messages`, { prompt: "Send" });
+  const call = (args: object) => callTool(app, run.mock.calls[0][0].mcpUrl, args);
+  for (const args of [
+    {},
+    { bot: "Atlas", message: " " },
+    { bot: "Atlas", message: "x".repeat(120001) },
+    { bot: "Atlas", message: "Hi", extra: true },
+  ]) {
+    expect((await call(args)).error?.code).toBe(-32602);
+  }
+  for (const bot of ["sender", "Missing", "Atlas"]) {
+    expect((await call({ bot, message: "Hi" })).result.isError).toBe(true);
+  }
+  expect(run).toHaveBeenCalledTimes(1);
 });

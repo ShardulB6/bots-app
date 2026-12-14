@@ -1,12 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { MAX_BOT_NOTES_CHARS, type BotFolder } from "../shared/bots.ts";
-import type { ChatBot, Project, Workspace } from "../shared/chat.ts";
+import { groupCandidates, type ChatBot, type Project, type Workspace } from "../shared/chat.ts";
 import { api } from "./api.ts";
 import { BotAvatar, Sprite } from "./bots/BotAvatar.tsx";
 import { Icon } from "./Icon.tsx";
 
 export type Editor =
-  | { kind: "bot"; location: string }
+  | { kind: "bot"; location: string; group?: boolean }
   | { kind: "notes"; bot: ChatBot }
   | { kind: "move"; bot: ChatBot }
   | { kind: "project"; item?: Project }
@@ -76,6 +76,7 @@ function Location({
 export function BotForm({
   data,
   first,
+  group,
   location,
   change,
   save,
@@ -85,6 +86,7 @@ export function BotForm({
   nameInput: React.Ref<HTMLInputElement>;
   data: Workspace;
   first: boolean;
+  group: boolean;
   location: string;
   change: (id: string) => void;
   save: (bot: ChatBot) => void;
@@ -92,11 +94,17 @@ export function BotForm({
 }) {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [members, setMembers] = useState<string[]>([]);
+  const projectOf = (id: string) =>
+    data.folders.find((folder) => folder.id === id)?.projectId ?? (id || null);
+  const candidates = group ? groupCandidates(data.bots, data.folders, projectOf(location)) : [];
+  const lead = candidates.find((bot) => bot.id === members[0]);
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setSaving(true);
     try {
-      save(await api<ChatBot>("bots", Object.fromEntries(new FormData(e.currentTarget))));
+      const fields = Object.fromEntries(new FormData(e.currentTarget));
+      save(await api<ChatBot>("bots", group ? { ...fields, members } : fields));
     } catch (e) {
       setError((e as Error).message);
       setSaving(false);
@@ -115,25 +123,80 @@ export function BotForm({
         id={first ? undefined : "editor-title"}
         className={first ? "mt-5 text-center text-3xl font-semibold tracking-tight" : "dialog-title"}
       >
-        {first ? "Create your first bot" : "Create a bot"}
+        {first ? "Create your first bot" : group ? "New group chat" : "Create a bot"}
       </h1>
       <p className={`mt-2 text-sm text-stone-500 ${first ? "text-center" : ""}`}>
-        Runs locally with {data.provider}. History is saved on this device.
+        {group
+          ? "The first bot you select leads the chat, delegates work, and reports back to you."
+          : `Runs locally with ${data.provider}. History is saved on this device.`}
       </p>
       <form onSubmit={submit} className="mt-6 grid gap-4">
         <label>
-          Bot name
-          <input ref={nameInput} name="name" required placeholder="e.g. Atlas" autoComplete="off" />
+          {group ? "Group name" : "Bot name"}
+          <input
+            ref={nameInput}
+            name="name"
+            required
+            placeholder={group ? "e.g. Launch crew" : "e.g. Atlas"}
+            autoComplete="off"
+          />
         </label>
         <label>
-          Role <span>Optional</span>
-          <textarea name="role" rows={2} placeholder="What should this bot help you with?" />
+          {group ? "Purpose" : "Role"} <span>Optional</span>
+          <textarea
+            name="role"
+            rows={2}
+            placeholder={group ? "What will this group work on?" : "What should this bot help you with?"}
+          />
         </label>
-        <Location data={data} value={location} change={change} cwd={data.cwd} />
-        <label>
-          Model <span>Optional</span>
-          <input name="model" placeholder={data.provider + " default"} spellCheck={false} />
-        </label>
+        <Location
+          data={data}
+          value={location}
+          change={(id) => {
+            if (projectOf(id) !== projectOf(location)) setMembers([]);
+            change(id);
+          }}
+          cwd={lead?.cwd ?? data.cwd}
+        />
+        {group ? (
+          <fieldset className="min-w-0">
+            <legend className="mb-2 text-sm font-medium">Members</legend>
+            {!candidates.length && (
+              <p className="text-sm text-stone-500">
+                {location
+                  ? "Add a bot to this project first."
+                  : "Add an unfiled bot or choose a project with bots."}
+              </p>
+            )}
+            <div className="flex max-h-48 flex-wrap gap-2 overflow-y-auto">
+              {candidates.map((bot) => {
+                const selected = members.includes(bot.id);
+                return (
+                  <button
+                    type="button"
+                    key={bot.id}
+                    aria-pressed={selected}
+                    title={bot.role || bot.name}
+                    className="flex max-w-full items-center gap-2 rounded-xl border border-stone-200 px-3 py-2 text-sm hover:bg-stone-50 aria-pressed:border-stone-500 aria-pressed:bg-stone-100"
+                    onClick={() =>
+                      setMembers(selected ? members.filter((id) => id !== bot.id) : [...members, bot.id])
+                    }
+                  >
+                    <BotAvatar bot={bot} className="size-5" />
+                    <span className="truncate">{bot.name}</span>
+                    {bot === lead && <span className="text-xs font-semibold text-orange-700">Lead</span>}
+                    {selected && bot !== lead && <span aria-hidden>✓</span>}
+                  </button>
+                );
+              })}
+            </div>
+          </fieldset>
+        ) : (
+          <label>
+            Model <span>Optional</span>
+            <input name="model" placeholder={data.provider + " default"} spellCheck={false} />
+          </label>
+        )}
         {error && <p role="alert">{error}</p>}
         <div className="mt-1 flex gap-3">
           {!first && (
@@ -141,8 +204,8 @@ export function BotForm({
               Cancel
             </button>
           )}
-          <button className="button primary flex-1" disabled={saving}>
-            Create bot <Icon name="arrow" />
+          <button className="button primary flex-1" disabled={saving || (group && !lead)}>
+            {group ? "Create group chat" : "Create bot"} <Icon name="arrow" />
           </button>
         </div>
       </form>

@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { ChatBot, ChatEvent, Turn, Workspace } from "../shared/chat.ts";
+import {
+  groupMembers,
+  type ChatBot,
+  type ChatEvent,
+  type Turn,
+  type Workspace,
+} from "../shared/chat.ts";
 import { BotAvatar } from "./bots/BotAvatar.tsx";
 import { Icon } from "./Icon.tsx";
 import { Sidebar } from "./Sidebar.tsx";
@@ -40,6 +46,7 @@ function Messages({ bot, turns }: { bot: ChatBot; turns: Turn[] }) {
       <div className="mx-auto max-w-3xl space-y-10 px-6 py-8 text-[15px] leading-7 wrap-anywhere">
         {turns.map((turn) => (
           <article key={turn.id}>
+            {turn.sender && <p className="mb-1 text-right text-xs text-stone-500">From {turn.sender}</p>}
             <div className="ml-auto w-fit max-w-[86%] rounded-2xl bg-stone-100 px-4 py-2.5 whitespace-pre-wrap">
               {turn.prompt}
             </div>
@@ -77,11 +84,13 @@ function Messages({ bot, turns }: { bot: ChatBot; turns: Turn[] }) {
 
 function Chat({
   bot,
+  members,
   provider,
   openMenu,
   edit,
 }: {
   bot: ChatBot;
+  members: ChatBot[];
   provider: string;
   openMenu: () => void;
   edit: (editor: Editor) => void;
@@ -92,6 +101,10 @@ function Chat({
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const working = turns.at(-1)?.status === "running";
+  const speaker = members[0] ?? bot;
+  const participants = members
+    .map((member, index) => (index === 0 ? `${member.name} (lead)` : member.name))
+    .join(", ");
   const path = "bots/" + bot.id;
   useEffect(() => {
     const source = new EventSource("/api/" + path + "/events");
@@ -128,9 +141,14 @@ function Chat({
         <button aria-label="Show bots" onClick={openMenu} className="md:hidden">
           <Icon name="menu" />
         </button>
-        <BotAvatar bot={bot} />
+        <BotAvatar bot={bot} members={members} />
         <div className="min-w-0 flex-1">
           <h1 className="truncate font-semibold">{bot.name}</h1>
+          {participants && (
+            <p className="truncate text-sm text-stone-600" title={participants}>
+              {participants}
+            </p>
+          )}
           <p className="truncate text-xs text-stone-500" title={bot.cwd}>
             {bot.cwd}
           </p>
@@ -138,11 +156,11 @@ function Chat({
         <button
           className="button"
           aria-label="Notes"
-          title="Bot notes"
-          onClick={() => edit({ kind: "notes", bot })}
+          title={members.length ? `Shared with ${speaker.name}, the group lead` : "Bot notes"}
+          onClick={() => edit({ kind: "notes", bot: speaker })}
         >
           <Icon name="notes" />
-          <span className="hidden sm:inline">Notes</span>
+          <span className="hidden sm:inline">{members.length ? "Lead notes" : "Notes"}</span>
         </button>
         <button
           className="button"
@@ -166,12 +184,12 @@ function Chat({
         </button>
       </header>
       {turns.length ? (
-        <Messages bot={bot} turns={turns} />
+        <Messages bot={speaker} turns={turns} />
       ) : (
         <div className="m-auto min-h-0 max-w-lg overflow-auto p-6 text-center wrap-anywhere">
           {online && (
             <>
-              <BotAvatar bot={bot} className="mx-auto size-16" />
+              <BotAvatar bot={bot} members={members} className="mx-auto size-16" />
               <h2 className="mt-4 text-2xl font-semibold tracking-tight">Chat with {bot.name}</h2>
               <p className="mt-2 line-clamp-3 text-stone-500">
                 {bot.role || "Send a message to get started."}
@@ -210,7 +228,7 @@ function Chat({
               <Icon name="terminal" />
               <span className="truncate">
                 {provider}
-                {bot.model && " · " + bot.model}
+                {speaker.model && " · " + speaker.model}
               </span>
             </span>
             {working ? (
@@ -290,6 +308,7 @@ function App() {
       nameInput={nameInput}
       data={data}
       first={!current}
+      group={editor?.kind === "bot" && !!editor.group}
       location={location}
       change={setLocation}
       cancel={cancel}
@@ -313,6 +332,18 @@ function App() {
       >
         <div className="flex items-center justify-between px-1 py-1">
           <Brand />
+          {current && (
+            <button
+              className="icon-button ml-auto mr-2"
+              aria-label="New group chat"
+              title="New group chat"
+              onClick={() =>
+                edit({ kind: "bot", group: true, location: current.folderId ?? current.projectId ?? "" })
+              }
+            >
+              <Icon name="group" />
+            </button>
+          )}
           <button className="button px-2.5! py-2!" onClick={() => edit({ kind: "bot", location: "" })}>
             <Icon name="add" />
             New bot
@@ -336,6 +367,7 @@ function App() {
           key={current.id}
           provider={data.provider}
           bot={current}
+          members={groupMembers(data.bots, current)}
           openMenu={() => setMenu(true)}
           edit={edit}
         />

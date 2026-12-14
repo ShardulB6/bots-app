@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { BotFolder } from "../shared/bots.ts";
-import type { ChatBot, Project, Workspace } from "../shared/chat.ts";
+import { groupMembers, type ChatBot, type Project, type Workspace } from "../shared/chat.ts";
 import { BotAvatar } from "./bots/BotAvatar.tsx";
 import { Icon } from "./Icon.tsx";
 import type { Editor } from "./Editor.tsx";
@@ -42,8 +42,13 @@ export function Sidebar({
         }}
         title={bot.name}
       >
-        <BotAvatar bot={bot} className="size-6" />
+        <BotAvatar bot={bot} members={groupMembers(bots, bot)} className="size-6" />
         <span className="truncate">{bot.name}</span>
+        {bot.members && (
+          <span className="ml-auto text-xs text-stone-500" aria-label="Group chat">
+            <Icon name="group" />
+          </span>
+        )}
       </button>
     );
   }
@@ -102,32 +107,47 @@ export function Sidebar({
           <button
             className="icon-button"
             aria-label={`Add to ${name}`}
-            title={folder ? "New bot" : `Add to ${name}`}
-            aria-expanded={folder ? undefined : adding === id}
-            onClick={() => (folder ? addBot() : setAdding(adding === id ? "" : id))}
+            title={`Add to ${name}`}
+            aria-expanded={adding === id}
+            onClick={() => setAdding(adding === id ? "" : id)}
           >
             <Icon name="add" />
           </button>
         </div>
         {adding === id && (
           <div
-            className="my-1 ml-5 flex gap-1 rounded-xl border border-stone-200 bg-white p-1 text-sm shadow-xs"
+            className="my-1 ml-5 grid rounded-xl border border-stone-200 bg-white p-1 text-sm shadow-xs"
             onKeyDown={(e) => {
               if (e.key === "Escape") setAdding("");
             }}
           >
-            <button className="flex-1 rounded-lg py-2 hover:bg-stone-100" onClick={addBot}>
+            <button className="add-item" onClick={addBot}>
+              <Icon name="add" />
               New bot
             </button>
             <button
-              className="flex-1 rounded-lg py-2 hover:bg-stone-100"
+              className="add-item"
+              disabled={!bots.length}
               onClick={() => {
                 setAdding("");
-                edit({ kind: "folder", project });
+                edit({ kind: "bot", location: id, group: true });
               }}
             >
-              New folder
+              <Icon name="group" />
+              New group chat
             </button>
+            {!folder && (
+              <button
+                className="add-item"
+                onClick={() => {
+                  setAdding("");
+                  edit({ kind: "folder", project });
+                }}
+              >
+                <Icon name="folder" />
+                New folder
+              </button>
+            )}
           </div>
         )}
         {expanded && (

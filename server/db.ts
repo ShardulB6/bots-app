@@ -40,8 +40,18 @@ export function openDb(filename: string) {
     )();
   }
 
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('bots') WHERE name = 'members'").get()) {
+    db.exec("ALTER TABLE bots ADD COLUMN members TEXT");
+  }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name = 'sender'").get()) {
+    db.exec("ALTER TABLE turns ADD COLUMN sender TEXT");
+  }
+
   // The newest chat is current. Older ones retain their sessions and transcripts.
-  const newChat = (botId: string) => db.prepare("INSERT INTO chats (botId) VALUES (?)").run(botId);
+  function newChat(botId: string) {
+    const { lastInsertRowid } = db.prepare("INSERT INTO chats (botId) VALUES (?)").run(botId);
+    return { id: Number(lastInsertRowid), sessionId: null };
+  }
 
   return {
     close: () => db.close(),
@@ -73,19 +83,23 @@ export function openDb(filename: string) {
     }),
     bots: () =>
       db
-        .prepare<[], ChatBot>("SELECT * FROM bots ORDER BY rowid")
+        .prepare<[], Omit<ChatBot, "members"> & { members: string | null }>(
+          "SELECT * FROM bots ORDER BY rowid",
+        )
         .all()
         .map((bot) => ({
           ...bot,
+          members: bot.members ? JSON.parse(bot.members) : undefined,
           projectId: bot.projectId ?? undefined,
           folderId: bot.folderId ?? undefined,
         })),
     createBot: db.transaction((bot: ChatBot) => {
       db.prepare(
-        `INSERT INTO bots (id, name, role, model, provider, cwd, projectId, folderId)
-        VALUES (@id, @name, @role, @model, @provider, @cwd, @projectId, @folderId)`,
+        `INSERT INTO bots (id, name, role, model, provider, cwd, projectId, folderId, members)
+        VALUES (@id, @name, @role, @model, @provider, @cwd, @projectId, @folderId, @members)`,
       ).run({
         ...bot,
+        members: bot.members ? JSON.stringify(bot.members) : null,
         model: bot.model ?? "",
         projectId: bot.projectId ?? null,
         folderId: bot.folderId ?? null,
@@ -115,16 +129,21 @@ export function openDb(filename: string) {
     history(chatId: number): Turn[] {
       return db
         .prepare<[number], Omit<Turn, "parts"> & { parts: string }>(
-          "SELECT id, prompt, parts, status, error FROM turns WHERE chatId = ? ORDER BY id",
+          "SELECT id, prompt, sender, parts, status, error FROM turns WHERE chatId = ? ORDER BY id",
         )
         .all(chatId)
-        .map((row) => ({ ...row, parts: JSON.parse(row.parts), error: row.error ?? undefined }));
+        .map((row) => ({
+          ...row,
+          parts: JSON.parse(row.parts),
+          sender: row.sender ?? undefined,
+          error: row.error ?? undefined,
+        }));
     },
-    start(chatId: number, prompt: string): Turn {
+    start(chatId: number, prompt: string, sender?: string): Turn {
       const { lastInsertRowid } = db
-        .prepare("INSERT INTO turns (chatId, prompt) VALUES (?, ?)")
-        .run(chatId, prompt);
-      return { id: Number(lastInsertRowid), prompt, parts: [], status: "running" };
+        .prepare("INSERT INTO turns (chatId, prompt, sender) VALUES (?, ?, ?)")
+        .run(chatId, prompt, sender ?? null);
+      return { id: Number(lastInsertRowid), prompt, sender, parts: [], status: "running" };
     },
     save(turn: Turn) {
       db.prepare("UPDATE turns SET parts = ?, status = ?, error = ? WHERE id = ?").run(

@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { BOT_NOTES_TOOL } from "./botPrompt.ts";
+import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL } from "./botPrompt.ts";
 import type { botNotes } from "./notes.ts";
 
 export type McpRequest = {
@@ -9,12 +9,13 @@ export type McpRequest = {
   params?: { protocolVersion?: string; name?: string; arguments?: Record<string, unknown> };
 };
 
-// Stateless Streamable HTTP. Each turn has its own URL and can only see its bot.
-export function botMcp(
+// Stateless Streamable HTTP. Each turn has its own URL and caller identity.
+export async function botMcp(
   c: Context,
   message: McpRequest | null,
   name: string,
   notes: ReturnType<typeof botNotes>,
+  send: (bot: string, message: string) => Promise<{ bot: string; reply: string }>,
 ) {
   if (message?.jsonrpc !== "2.0" || typeof message.method !== "string") {
     return c.json(
@@ -40,22 +41,38 @@ export function botMcp(
     case "ping":
       return reply({});
     case "tools/list":
-      return reply({ tools: [BOT_NOTES_TOOL] });
+      return reply({ tools: [BOT_NOTES_TOOL, BOT_MESSAGE_TOOL] });
     case "tools/call": {
-      if (params?.name !== BOT_NOTES_TOOL.name) return fail(-32602, "Unknown tool");
-      const args = params.arguments === undefined ? {} : params.arguments;
-      if (
-        !args ||
-        typeof args !== "object" ||
-        Array.isArray(args) ||
-        Object.keys(args).some((key) => key !== "notes") ||
-        ("notes" in args && typeof args.notes !== "string")
-      ) {
-        return fail(-32602, "Expected an optional notes string.");
+      const args = params?.arguments === undefined ? {} : params.arguments;
+      if (!args || typeof args !== "object" || Array.isArray(args)) {
+        return fail(-32602, "Expected an object of tool arguments.");
       }
+      const result = (value: object) =>
+        reply({ content: [{ type: "text", text: JSON.stringify(value) }] });
       try {
+        if (params?.name === BOT_MESSAGE_TOOL.name) {
+          const { bot, message } = args;
+          if (
+            Object.keys(args).some((key) => key !== "bot" && key !== "message") ||
+            typeof bot !== "string" ||
+            !bot.trim() ||
+            typeof message !== "string" ||
+            !message.trim() ||
+            message.length > BOT_MESSAGE_TOOL.inputSchema.properties.message.maxLength
+          ) {
+            return fail(-32602, "Expected a bot name and a message of up to 120,000 characters.");
+          }
+          return result(await send(bot.trim(), message));
+        }
+        if (params?.name !== BOT_NOTES_TOOL.name) return fail(-32602, "Unknown tool");
+        if (
+          Object.keys(args).some((key) => key !== "notes") ||
+          ("notes" in args && typeof args.notes !== "string")
+        ) {
+          return fail(-32602, "Expected an optional notes string.");
+        }
         const text = typeof args.notes === "string" ? notes.save(args.notes) : notes.read();
-        return reply({ content: [{ type: "text", text: JSON.stringify({ bot: name, notes: text }) }] });
+        return result({ bot: name, notes: text });
       } catch (error) {
         return reply({ isError: true, content: [{ type: "text", text: (error as Error).message }] });
       }

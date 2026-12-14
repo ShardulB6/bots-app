@@ -4,8 +4,8 @@ import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { resolveBotProjectId } from "../shared/bots.ts";
-import type { ChatBot, ChatEvent, Turn } from "../shared/chat.ts";
+import { resolveBotProjectId, resolveSpeakingBot, type Bot } from "../shared/bots.ts";
+import { groupCandidates, type ChatBot, type ChatEvent } from "../shared/chat.ts";
 import { botMcp, type McpRequest } from "./botMcp.ts";
 import { botPrompt } from "./botPrompt.ts";
 import type { openDb } from "./db.ts";
@@ -31,7 +31,10 @@ export function createApp(
 ) {
   const app = new Hono();
   const updates = new EventEmitter();
-  const running = new Map<string, { controller: AbortController; token: string; bot: ChatBot }>();
+  const running = new Map<
+    string,
+    { controller: AbortController; token: string; bot: ChatBot; speaker: Bot }
+  >();
   let closing = false;
   function close() {
     closing = true;
@@ -141,15 +144,32 @@ export function createApp(
     const body = await c.req.json<Record<string, unknown>>().catch(() => null);
     const name = field(body?.name);
     if (!body || !name) return c.json({ error: "Enter a bot name." }, 400);
-    const place = location(body, process.cwd());
+    const { members } = body;
+    if (
+      members !== undefined &&
+      (!Array.isArray(members) || !members.length || new Set(members).size !== members.length)
+    ) {
+      return c.json({ error: "Choose one or more distinct bots for this group." }, 400);
+    }
+    const bots = members ? db.bots() : [];
+    const lead = members ? bots.find((bot) => bot.id === members[0]) : undefined;
+    const place = location(body, lead?.cwd ?? process.cwd());
     if (place.error !== undefined) return c.json({ error: place.error }, 400);
+    if (members) {
+      const folders = db.folders();
+      const candidates = groupCandidates(bots, folders, resolveBotProjectId(folders, place));
+      if (!members.every((id) => candidates.some((bot) => bot.id === id))) {
+        return c.json({ error: "Choose individual bots from the group’s project." }, 400);
+      }
+    }
     const bot: ChatBot = {
       id: crypto.randomUUID(),
       name,
       ...place,
       role: field(body.role),
-      model: field(body.model),
-      provider: provider.id,
+      members,
+      model: lead ? lead.model : field(body.model),
+      provider: lead?.provider ?? provider.id,
     };
     db.createBot(bot);
     return c.json(bot, 201);
@@ -157,8 +177,9 @@ export function createApp(
 
   app.on(["GET", "POST"], "/api/bots/:id/notes", async (c) => {
     const id = c.req.param("id");
-    if (!db.currentChat(id)) return c.json({ error: "Bot not found." }, 404);
-    const notes = botNotes(notesDir, id);
+    const resolved = resolveSpeakingBot(db.bots(), id);
+    if (!resolved) return c.json({ error: "Bot not found." }, 404);
+    const notes = botNotes(notesDir, resolved.speaker.id);
     try {
       if (c.req.method === "GET") return c.json({ notes: notes.read() });
       const body = await c.req.json<Record<string, unknown>>().catch(() => null);
@@ -181,8 +202,25 @@ export function createApp(
     const message = await c.req.json<McpRequest>().catch(() => null);
     const active = [...running.values()].find((turn) => turn.token === c.req.param("token"));
     if (!active || active.controller.signal.aborted) return c.notFound();
-    const { bot } = active;
-    return botMcp(c, message, bot.name, botNotes(notesDir, bot.id));
+    const { bot, speaker } = active;
+    return botMcp(c, message, speaker.name, botNotes(notesDir, speaker.id), async (name, prompt) => {
+      const bots = db.bots();
+      const matches = bots.filter((candidate) => candidate.name.toLowerCase() === name.toLowerCase());
+      const members = matches.filter((candidate) => bot.members?.includes(candidate.id));
+      const targets = members.length ? members : matches;
+      if (!targets.length) throw new Error(`No bot or group chat is named “${name}”.`);
+      if (targets.length > 1) throw new Error(`More than one bot or group chat is named “${name}”.`);
+      const target = targets[0];
+      if (target.id === bot.id || target.id === speaker.id)
+        throw new Error("You cannot message yourself.");
+      const started = startReply(bots, target, prompt, bot.name);
+      if ("error" in started) throw new Error(started.error);
+      const turn = await started.done;
+      if (turn.status === "stopped") throw new Error(`${target.name} was stopped.`);
+      if (turn.status === "error") throw new Error(turn.error);
+      const text = turn.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+      return { bot: target.name, reply: text };
+    });
   });
 
   app.get("/api/bots/:id/events", (c) => {
@@ -216,10 +254,20 @@ export function createApp(
     return c.body(null, 204);
   });
 
-  async function reply(bot: ChatBot, chat: { id: number; sessionId: string | null }, turn: Turn) {
+  function startReply(bots: ChatBot[], bot: ChatBot, prompt: string, sender?: string) {
+    // A waiting caller is still running, so cycles fail here instead of deadlocking.
+    if (running.has(bot.id)) return { error: `${bot.name} is already replying.` };
+    const resolved = resolveSpeakingBot(bots, bot.id);
+    if (!resolved) return { error: "This group has no available lead." };
+    return { done: reply(bot, resolved.speaker, botPrompt(bots, bot.id), prompt, sender) };
+  }
+
+  async function reply(bot: ChatBot, speaker: Bot, identity: string, prompt: string, sender?: string) {
+    const chat = db.currentChat(bot.id) ?? db.newChat(bot.id);
+    const turn = db.start(chat.id, prompt, sender);
     const controller = new AbortController();
     const token = crypto.randomUUID();
-    running.set(bot.id, { controller, token, bot });
+    running.set(bot.id, { controller, token, bot, speaker });
     updates.emit(bot.id, { turn });
     // Batch fast deltas into one SQLite write and screen update.
     let pending: NodeJS.Timeout | undefined;
@@ -229,12 +277,11 @@ export function createApp(
       updates.emit(bot.id, { turn });
     }
     try {
-      const notes = botNotes(notesDir, bot.id).read();
-      const identity = botPrompt([bot], bot.id);
+      const notes = botNotes(notesDir, speaker.id).read();
       await provider.run(
         {
           cwd: bot.cwd,
-          model: bot.model,
+          model: speaker.model,
           systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
           mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
           sessionId: chat.sessionId,
@@ -267,6 +314,7 @@ export function createApp(
       flush();
       if (closing && !running.size) db.close();
     }
+    return turn;
   }
 
   app.post("/api/bots/:id/messages", async (c) => {
@@ -274,12 +322,11 @@ export function createApp(
     const prompt = field(body?.prompt);
     if (!prompt) return c.json({ error: "Enter a message." }, 400);
     const id = c.req.param("id");
-    const bot = db.bots().find((b) => b.id === id);
-    const chat = db.currentChat(id);
-    if (!bot || !chat) return c.json({ error: "Bot not found." }, 404);
-    if (running.has(id)) return c.json({ error: "This bot is already replying." }, 409);
-    const turn = db.start(chat.id, prompt);
-    void reply(bot, chat, turn);
+    const bots = db.bots();
+    const bot = bots.find((b) => b.id === id);
+    if (!bot) return c.json({ error: "Bot not found." }, 404);
+    const started = startReply(bots, bot, prompt);
+    if ("error" in started) return c.json({ error: started.error }, 409);
     return c.body(null, 202);
   });
 

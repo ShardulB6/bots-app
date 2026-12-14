@@ -66,6 +66,7 @@ export const claude: Provider = {
       JSON.stringify({ mcpServers: { bots: { type: "http", url: mcpUrl } } }),
       "--allowedTools",
       "mcp__bots__bot_notes",
+      "mcp__bots__bot_message",
     ];
     if (model) args.push("--model", model);
     if (sessionId) args.push("--resume", sessionId);
