@@ -1,6 +1,44 @@
 @import "tailwindcss";
 
+/* The app uses white for the canvas and inverse text, and stone for its neutral scale. */
+:root.dark {
+  color-scheme: dark;
+  --color-white: #1c1b1a;
+  --color-stone-50: #151514;
+  --color-stone-100: #2c2b29;
+  --color-stone-200: #403e3b;
+  --color-stone-300: #66635f;
+  --color-stone-400: #9e9a94;
+  --color-stone-500: #b4afa8;
+  --color-stone-600: #ccc8c2;
+  --color-stone-700: #ddd9d3;
+  --color-stone-900: #f5f3ef;
+  --color-red-700: #ff9891;
+  --color-red-800: #ffb5ae;
+  --color-orange-700: #ffab78;
+  --color-amber-50: #392c18;
+  --color-amber-200: #775827;
+  --color-amber-800: #ffcf79;
+  --color-emerald-50: #12382d;
+  --color-emerald-700: #50d5a6;
+  --color-emerald-800: #80e8bd;
+}
+
+:root.dark body {
+  color: var(--color-stone-900);
+}
+:root.dark ::placeholder {
+  color: var(--color-stone-400);
+}
+:root.dark dialog {
+  background: #232220;
+}
+:root.dark dialog::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
 body {
+  background: var(--color-white);
   color: #24231f;
   font-family: Inter, system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -58,7 +96,7 @@ label textarea {
   position: absolute;
   inset: -25% 0 -20%;
   z-index: -1;
-  background: radial-gradient(#d6d3d1 1px, transparent 1.3px) center / 13px 13px;
+  background: radial-gradient(var(--color-stone-300) 1px, transparent 1.3px) center / 13px 13px;
   mask-image: radial-gradient(ellipse, black 25%, transparent 70%);
 }
 .icon-button {

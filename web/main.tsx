@@ -21,7 +21,6 @@ import { Sidebar } from "./Sidebar.tsx";
 import { BotForm, NotesEditor, Organize, type Editor } from "./Editor.tsx";
 import { Providers, ChangeProvider } from "./Providers.tsx";
 import { api } from "./api.ts";
-import "./style.css";
 
 function Brand() {
   return (
@@ -183,6 +182,25 @@ function Archive({ done }: { done: () => void }) {
         </div>
       )}
     </main>
+  );
+}
+
+function ThemeToggle() {
+  const [dark, setDark] = useState(() => document.documentElement.classList.contains("dark"));
+  const label = dark ? "Switch to light mode" : "Switch to dark mode";
+  return (
+    <button
+      className="button"
+      aria-label={label}
+      title={label}
+      onClick={() => {
+        document.documentElement.classList.toggle("dark", !dark);
+        localStorage.setItem("theme", dark ? "light" : "dark");
+        setDark(!dark);
+      }}
+    >
+      <Icon name={dark ? "sun" : "moon"} />
+    </button>
   );
 }
 
@@ -593,6 +611,7 @@ function App() {
             <span className="hidden sm:inline">Market</span>
           </button>
           <ProvidersButton open={() => edit({ kind: "providers" })} />
+          <ThemeToggle />
         </header>
         {approvals[0] && <Approvals key={approvals[0].id} request={approvals[0]} />}
         {archive && <Archive done={() => setArchive(false)} />}
