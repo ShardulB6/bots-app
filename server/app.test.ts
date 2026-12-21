@@ -1,6 +1,6 @@
 import { executorDraft } from "../web/market/mcpServerForm.ts";
 import Database from "better-sqlite3";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -35,14 +35,16 @@ function start(filename = ":memory:") {
   const db = openDb(filename);
   const run = vi.fn(fake.run);
   const other = vi.fn(fake.run);
-  const notesDir = join(filename === ":memory:" ? tempDirectory() : dirname(filename), "notes");
+  const dataDir = filename === ":memory:" ? tempDirectory() : dirname(filename);
+  const notesDir = join(dataDir, "notes");
+  const workspacesDir = join(dataDir, "workspaces");
   const { app, close } = createApp(
     db,
     [
       { ...fake, run },
       { ...fake, id: "other", name: "Other", run: other },
     ],
-    notesDir,
+    { notesDir, workspacesDir },
   );
   cleanup.push(close);
   const request = (path: string, data = {}) =>
@@ -84,7 +86,7 @@ function start(filename = ":memory:") {
       }
     };
   }
-  return { app, db, run, other, create, post, request, add, subscribe, close, notesDir };
+  return { app, db, run, other, create, post, request, add, subscribe, close, notesDir, workspacesDir };
 }
 
 it("streams text and tool calls, then restores history and resumes after a restart", async () => {
@@ -239,11 +241,59 @@ it("persists the sidebar, runs bots in their project, and keeps chats when reorg
   expect(db.history(chat.id)[0].prompt).toBe("Check");
 });
 
+it("keeps existing folders at the top level and allows one level of subfolders per project", async () => {
+  const filename = join(tempDirectory(), "old.sqlite");
+  const old = new Database(filename);
+  old.exec(`
+    CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, cwd TEXT UNIQUE);
+    CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT, projectId TEXT REFERENCES projects(id));
+    INSERT INTO projects VALUES ('a', 'Orbit', '/old/path');
+    INSERT INTO folders VALUES ('parent', 'Design', 'a');
+  `);
+  old.close();
+  const { db, add, request } = start(filename);
+  expect(db.folders()[0]).toMatchObject({ name: "Design", parentId: null });
+  const draft = { projectId: "a", parentId: "parent", name: "Icons" };
+  const child = await add<BotFolder>("folders", draft);
+  const other = await add<Project>("projects", { name: "Other" });
+  expect((await request("folders", { ...draft, parentId: child.id })).status).toBe(400);
+  expect((await request("folders", { ...draft, parentId: "missing" })).status).toBe(404);
+  expect((await request("folders", { ...draft, projectId: other.id })).status).toBe(404);
+  expect(db.folders()).toHaveLength(2);
+});
+
+it("preserves subfolder contents and sessions when removing either level", async () => {
+  const filename = join(tempDirectory(), "chat.sqlite");
+  const first = start(filename);
+  const project = await first.add<Project>("projects", { name: "Orbit" });
+  const projectId = project.id;
+  const parent = await first.add<BotFolder>("folders", { projectId, name: "Design" });
+  const nested = { projectId, parentId: parent.id };
+  const a = await first.add<BotFolder>("folders", { ...nested, name: "Icons" });
+  const b = await first.add<BotFolder>("folders", { ...nested, name: "Logos" });
+  const bot = await first.add<ChatBot>("bots", { name: "Pixel", folderId: a.id });
+  const group = await first.add<ChatBot>("bots", { name: "Studio", members: [bot.id], folderId: b.id });
+  first.db.setSession(first.db.currentChat(bot.id)!.id, "existing");
+  first.close();
+
+  const { db, request, post } = start(filename);
+  expect(db.folders()).toEqual([parent, a, b]);
+  expect((await request(`folders/${a.id}/remove`)).status).toBe(204);
+  expect(db.bots()[0]).toMatchObject({ folderId: parent.id, cwd: project.cwd });
+  expect((await request(`folders/${parent.id}/remove`)).status).toBe(204);
+  expect(db.folders()).toEqual([{ ...b, parentId: null }]);
+  expect(db.bots()[0]).toMatchObject({ projectId, folderId: undefined });
+  expect(db.bots()[1]).toMatchObject({ id: group.id, folderId: b.id, cwd: project.cwd });
+  expect((await post(`/${bot.id}/location`, { folderId: b.id })).status).toBe(200);
+  expect(db.currentChat(bot.id)?.sessionId).toBe("existing");
+});
+
 it("moves bots between projects and keeps both direct and nested bots on project removal", async () => {
   const { add, post, db, request } = start();
   const a = await add<Project>("projects", { cwd: tempDirectory() });
   const b = await add<Project>("projects", { cwd: tempDirectory() });
-  const folder = await add<BotFolder>("folders", { projectId: b.id, name: "Design" });
+  const parent = await add<BotFolder>("folders", { projectId: b.id, name: "Design" });
+  const folder = await add<BotFolder>("folders", { projectId: b.id, parentId: parent.id, name: "UI" });
   const bot = await add<ChatBot>("bots", { name: "Pixel", projectId: a.id });
   const chat = db.currentChat(bot.id);
   await add<ChatBot>("bots", { name: "Bridge", projectId: b.id });
@@ -257,6 +307,44 @@ it("moves bots between projects and keeps both direct and nested bots on project
     expect(saved).toMatchObject({ cwd: b.cwd, projectId: undefined, folderId: undefined });
   }
   expect(db.currentChat(bot.id)).toEqual(chat);
+});
+
+it("creates a folder in app storage for a named project and shares it with the project's bots", async () => {
+  const { add, request, workspacesDir } = start();
+  const name = "../My Project";
+  const project = await add<Project>("projects", { name });
+  expect(project.name).toBe(name);
+  expect(dirname(project.cwd)).toBe(workspacesDir);
+  expect(readdirSync(project.cwd)).toEqual([]);
+  const bot = await add<ChatBot>("bots", { name: "Atlas", projectId: project.id });
+  expect(bot.cwd).toBe(project.cwd);
+  const file = join(project.cwd, "work.txt");
+  writeFileSync(file, "saved work");
+  expect((await request(`projects/${project.id}/remove`)).status).toBe(204);
+  expect(readFileSync(file, "utf8")).toBe("saved work");
+  const next = await add<Project>("projects", { name });
+  expect(next.cwd).not.toBe(project.cwd);
+});
+
+it("does not fall back to another directory when app storage is unavailable", async () => {
+  const { db, request, workspacesDir } = start();
+  writeFileSync(workspacesDir, "blocked");
+  expect((await request("projects", { name: "Orbit" })).status).toBe(500);
+  expect((await request("bots", { name: "Atlas" })).status).toBe(500);
+  expect(db.projects()).toEqual([]);
+  expect(db.bots()).toEqual([]);
+});
+
+it("requires a name for app storage and never creates a missing external folder", async () => {
+  const { db, request } = start();
+  const parent = tempDirectory();
+  const cwd = join(parent, "missing");
+  expect((await request("projects", { name: " " })).status).toBe(400);
+  expect((await request("projects", { name: "Example", cwd })).status).toBe(400);
+  expect((await request("bots", { name: "Atlas", cwd })).status).toBe(400);
+  expect(readdirSync(parent)).toEqual([]);
+  expect(db.projects()).toEqual([]);
+  expect(db.bots()).toEqual([]);
 });
 
 it("rejects invalid directories, duplicate paths, and invalid bot locations", async () => {
@@ -787,9 +875,24 @@ it("refuses deletion while a bot or affected group is replying", async () => {
   expect((await post("/" + bot.id + "/remove")).status).toBe(200);
 });
 
-it("requires a working folder for unfiled bots", async () => {
+it("gives new unfiled bots separate folders in app storage and keeps them across restarts", async () => {
+  const filename = join(tempDirectory(), "chat.sqlite");
+  const { add, workspacesDir, close } = start(filename);
+  const a = await add<ChatBot>("bots", { name: "Atlas" });
+  const b = await add<ChatBot>("bots", { name: "/tmp/Scout" });
+  expect(dirname(a.cwd)).toBe(workspacesDir);
+  expect(dirname(b.cwd)).toBe(workspacesDir);
+  expect(b.cwd).not.toBe(a.cwd);
+  expect(readdirSync(a.cwd)).toEqual([]);
+  const group = await add<ChatBot>("bots", { name: "Crew", members: [a.id, b.id] });
+  expect(group.cwd).toBe(a.cwd);
+  close();
+  expect(start(filename).db.bots().map((bot) => bot.cwd)).toEqual([a.cwd, b.cwd, a.cwd]);
+});
+
+it("validates explicitly chosen working folders for unfiled bots", async () => {
   const { post, db } = start();
-  for (const cwd of [undefined, "", "  ", 123, "./package.json"]) {
+  for (const cwd of ["", "  ", 123, "./package.json"]) {
     const result = await post("", { name: "Alone", cwd });
     expect(result.status).toBe(400);
     expect(await result.json()).toMatchObject({ error: "Choose an existing working folder." });

@@ -492,7 +492,10 @@ function App() {
     const target = place ?? location;
     const folder = next.folders.find((f) => f.id === target);
     setLocation(folder || next.projects.some((p) => p.id === target) ? target : "");
-    if (place) setCollapsed((ids) => ids.filter((id) => id !== place && id !== folder?.projectId));
+    if (place) {
+      const path = [place, folder?.parentId, folder?.projectId];
+      setCollapsed((ids) => ids.filter((id) => !path.includes(id)));
+    }
   }
   const saveBots = (bots: ChatBot[]) => {
     const ids = new Set(bots.map((b) => b.id));

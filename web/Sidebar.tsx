@@ -60,18 +60,16 @@ export function Sidebar({
     );
   }
 
-  function branch(project: Project, folder?: BotFolder): React.ReactElement | null {
+  function branch(project: Project, folder?: BotFolder, parentMatches = false): React.ReactElement | null {
     const { id, name } = folder ?? project;
-    const showAll = matches(project) || (folder && matches(folder));
+    const showAll = parentMatches || matches(folder ?? project);
     const rows = bots.filter(
       (bot) => (folder ? bot.folderId : bot.projectId) === id && (showAll || matches(bot)),
     );
-    const children = folder
-      ? []
-      : folders
-          .filter((f) => f.projectId === id)
-          .map((f) => branch(project, f))
-          .filter(Boolean);
+    const children = folders
+      .filter((f) => f.projectId === project.id && f.parentId === (folder?.id ?? null))
+      .map((f) => branch(project, f, showAll))
+      .filter(Boolean);
     if (!showAll && !rows.length && !children.length) return null;
     const expanded = !(term ? hiddenResults : collapsed).includes(id);
     function toggleBranch() {
@@ -143,16 +141,16 @@ export function Sidebar({
               <Icon name="group" />
               New group chat
             </button>
-            {!folder && (
+            {!folder?.parentId && (
               <button
                 className="add-item"
                 onClick={() => {
                   setAdding("");
-                  edit({ kind: "folder", project });
+                  edit({ kind: "folder", project, parent: folder });
                 }}
               >
                 <Icon name="folder" />
-                New folder
+                {folder ? "New subfolder" : "New folder"}
               </button>
             )}
           </div>

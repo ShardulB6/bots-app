@@ -19,6 +19,8 @@ export interface Bot {
 export interface BotFolder {
   id: string;
   projectId: string;
+  /** Null for top-level folders. A subfolder can only have a top-level parent. */
+  parentId: string | null;
   name: string;
 }
 

@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
 import { Hono } from "hono";
@@ -38,10 +38,20 @@ const directory = (value: string) => resolve(value.replace(/^~(?=\/|$)/, homedir
 export function createApp(
   db: ReturnType<typeof openDb>,
   builtins: Provider[],
-  notesDir: string,
+  { notesDir, workspacesDir }: { notesDir: string; workspacesDir: string },
   port = 4321,
 ) {
   const app = new Hono();
+  function createWorkspace(name: string) {
+    // Names are display text, never paths. A reused name gets a fresh directory.
+    const prefix = name.replace(/[^\p{L}\p{N}_-]+/gu, "-").slice(0, 48);
+    try {
+      mkdirSync(workspacesDir, { recursive: true, mode: 0o700 });
+      return mkdtempSync(resolve(workspacesDir, prefix + "-"));
+    } catch {
+      return undefined;
+    }
+  }
   const providers = () => [...builtins, ...db.agents().map(acp)];
   const updates = new EventEmitter();
   let version = 0;
@@ -196,14 +206,21 @@ export function createApp(
 
   app.post("/api/projects", async (c) => {
     const body = await c.req.json<Record<string, unknown>>().catch(() => null);
-    const path = field(body?.cwd);
-    const cwd = directory(path);
-    if (!path || !isDirectory(cwd))
-      return c.json({ error: "Choose an existing project directory." }, 400);
-    if (db.projects().some((project) => project.cwd === cwd)) {
-      return c.json({ error: "That directory is already a project." }, 409);
+    const name = field(body?.name);
+    let cwd: string | undefined;
+    if (body?.cwd === undefined) {
+      if (!name) return c.json({ error: "Enter a project name." }, 400);
+      cwd = createWorkspace(name);
+      if (!cwd) return c.json({ error: "Could not create the project folder in app storage." }, 500);
+    } else {
+      const path = field(body.cwd);
+      cwd = directory(path);
+      if (!path || !isDirectory(cwd))
+        return c.json({ error: "Choose an existing project directory." }, 400);
+      if (db.projects().some((project) => project.cwd === cwd))
+        return c.json({ error: "That directory is already a project." }, 409);
     }
-    const project = { id: crypto.randomUUID(), name: field(body?.name) || basename(cwd) || cwd, cwd };
+    const project = { id: crypto.randomUUID(), name: name || basename(cwd) || cwd, cwd };
     db.createProject(project);
     return c.json(project, 201);
   });
@@ -216,7 +233,13 @@ export function createApp(
     if (!db.projects().some((project) => project.id === projectId)) {
       return c.json({ error: "Project not found." }, 404);
     }
-    const folder = { id: crypto.randomUUID(), projectId, name };
+    const parentId = body?.parentId == null ? null : field(body.parentId);
+    if (parentId !== null) {
+      const parent = db.folders().find((f) => f.id === parentId && f.projectId === projectId);
+      if (!parent) return c.json({ error: "Parent folder not found in this project." }, 404);
+      if (parent.parentId) return c.json({ error: "Subfolders cannot contain folders." }, 400);
+    }
+    const folder = { id: crypto.randomUUID(), projectId, parentId, name };
     db.createFolder(folder);
     return c.json(folder, 201);
   });
@@ -250,7 +273,9 @@ export function createApp(
     const parent = resolveBotProjectId(db.folders(), { projectId, folderId });
     const project = db.projects().find((project) => project.id === parent);
     if ((projectId || folderId) && !project) return { error: "Project or folder not found." };
-    const path = field(body.cwd) || fallback;
+    // A new unfiled bot gets its own folder once the rest of the form is valid.
+    if (!project && body.cwd === undefined && !fallback) return { projectId, folderId, cwd: "" };
+    const path = body.cwd === undefined ? fallback : field(body.cwd);
     const cwd = project?.cwd ?? (path ? directory(path) : "");
     if (!cwd || !isDirectory(cwd)) return { error: "Choose an existing working folder." };
     return { projectId, folderId, cwd };
@@ -396,12 +421,15 @@ export function createApp(
     const avatar = members ? undefined : field(body.avatar) || undefined;
     if (avatar && !BOT_SPRITES.some((s) => s.name === avatar))
       return c.json({ error: "Choose an avatar." }, 400);
+    const cwd = place.cwd || createWorkspace(name);
+    if (!cwd) return c.json({ error: "Could not create the working folder in app storage." }, 500);
     const id = crypto.randomUUID();
     const bot: ChatBot = {
       avatar,
       id,
       name,
       ...place,
+      cwd,
       role: field(body.role),
       members,
       model: lead ? lead.model : field(body.model),

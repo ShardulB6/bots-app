@@ -31,7 +31,10 @@ export default defineConfig({
         const { app, close } = createApp(
           db,
           testing ? [fake] : [claude, codex],
-          testing ? "data/fake-notes" : "data/notes",
+          {
+            notesDir: testing ? "data/fake-notes" : "data/notes",
+            workspacesDir: testing ? "data/fake-workspaces" : "data/workspaces",
+          },
           server.config.server.port,
         );
         const handle = getRequestListener(app.fetch);

@@ -23,11 +23,55 @@ function useStatus(provider: ProviderInfo, refresh = 0) {
   return status;
 }
 
+function ModelField({ provider, saved = "" }: { provider: ProviderInfo; saved?: string }) {
+  const [refresh, setRefresh] = useState(0);
+  const status = useStatus(provider, refresh);
+  const [model, setModel] = useState(saved);
+  const custom = useId();
+  const models = status?.models ?? [];
+  return (
+    <>
+      <label>
+        Model <span>{status ? "Optional" : "Loading…"}</span>
+        <select
+          name={model === custom ? undefined : "model"}
+          value={model}
+          onChange={(e) => setModel(e.target.value)}
+        >
+          <option value="">CLI default</option>
+          {saved && !models.includes(saved) && <option value={saved}>{saved}</option>}
+          {models.map((id) => (
+            <option key={id} value={id}>{id}</option>
+          ))}
+          <option value={custom}>Custom model…</option>
+        </select>
+      </label>
+      {model === custom && (
+        <label className="col-span-2">
+          Model ID
+          <input name="model" autoFocus required defaultValue={saved} autoComplete="off" spellCheck={false} />
+        </label>
+      )}
+      {status && status.state !== "ready" && (
+        <p className="col-span-2 text-sm text-amber-800">
+          {status.detail}{" "}
+          <button type="button" className="underline" onClick={() => setRefresh((n) => n + 1)}>
+            Retry
+          </button>
+        </p>
+      )}
+      {status?.state === "ready" && !models.length && (
+        <p className="col-span-2 text-sm text-stone-600">
+          No models listed. Use the CLI default or enter a custom model ID.
+        </p>
+      )}
+    </>
+  );
+}
+
 export function ProviderFields({ providers, bot }: { providers: ProviderInfo[]; bot?: ChatBot }) {
   const [selected, select] = useState(bot?.provider ?? providers[0].id);
   const provider = providers.find((p) => p.id === selected) ?? providers[0];
-  const status = useStatus(provider);
-  const list = useId();
   return (
     <>
       <div className="grid grid-cols-2 gap-3">
@@ -41,28 +85,12 @@ export function ProviderFields({ providers, bot }: { providers: ProviderInfo[]; 
             ))}
           </select>
         </label>
-        <label>
-          Model <span>Optional</span>
-          <input
-            name="model"
-            key={provider.id}
-            defaultValue={bot?.provider === provider.id ? bot.model : ""}
-            list={list}
-            placeholder="CLI default"
-            autoComplete="off"
-            spellCheck={false}
-          />
-          <datalist id={list}>{status?.models.map((id) => <option key={id} value={id} />)}</datalist>
-        </label>
+        <ModelField
+          key={provider.id}
+          provider={provider}
+          saved={bot?.provider === provider.id ? bot.model : undefined}
+        />
       </div>
-      {status && status.state !== "ready" && (
-        <p className="-mt-2 text-sm text-amber-800">{status.detail}</p>
-      )}
-      {provider.command && status?.state === "ready" && !status.models.length && (
-        <p className="text-sm text-stone-600">
-          This agent uses its default model unless it offers model selection during a session.
-        </p>
-      )}
       {bot && provider.id !== bot.provider && (
         <p className="text-sm text-stone-600">
           This starts a fresh session for {bot.name} and any groups it leads. Earlier messages stay

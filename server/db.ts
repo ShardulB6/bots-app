@@ -43,6 +43,9 @@ export function openDb(filename: string) {
     UPDATE turns SET status = 'stopped' WHERE status = 'running';
   `);
 
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('folders') WHERE name = 'parentId'").get()) {
+    db.exec("ALTER TABLE folders ADD COLUMN parentId TEXT REFERENCES folders(id) ON DELETE SET NULL");
+  }
   // Existing bots stay unfiled. Keep their cwd when removing a project, too.
   if (!db.prepare("SELECT 1 FROM pragma_table_info('bots') WHERE name = 'projectId'").get()) {
     db.transaction(() =>
@@ -135,9 +138,9 @@ export function openDb(filename: string) {
       db.prepare("INSERT INTO projects (id, name, cwd) VALUES (@id, @name, @cwd)").run(project);
     },
     createFolder(folder: BotFolder) {
-      db.prepare("INSERT INTO folders (id, name, projectId) VALUES (@id, @name, @projectId)").run(
-        folder,
-      );
+      db.prepare(
+        "INSERT INTO folders (id, name, projectId, parentId) VALUES (@id, @name, @projectId, @parentId)",
+      ).run(folder);
     },
     renameProject(id: string, name: string) {
       db.prepare("UPDATE projects SET name = ? WHERE id = ?").run(name, id);
@@ -149,8 +152,9 @@ export function openDb(filename: string) {
       db.prepare("DELETE FROM projects WHERE id = ?").run(id);
     },
     removeFolder: db.transaction((folder: BotFolder) => {
-      db.prepare("UPDATE bots SET projectId = ?, folderId = NULL WHERE folderId = ?").run(
-        folder.projectId,
+      db.prepare("UPDATE bots SET projectId = ?, folderId = ? WHERE folderId = ?").run(
+        folder.parentId ? null : folder.projectId,
+        folder.parentId,
         folder.id,
       );
       db.prepare("DELETE FROM folders WHERE id = ?").run(folder.id);
