@@ -29,6 +29,10 @@ function ModelField({ provider, saved = "" }: { provider: ProviderInfo; saved?: 
   const [model, setModel] = useState(saved);
   const custom = useId();
   const models = status?.models ?? [];
+  // A select submits its first option if a refresh drops the selected model.
+  const options = new Set(models);
+  if (saved) options.add(saved);
+  if (model && model !== custom) options.add(model);
   return (
     <>
       <label>
@@ -39,9 +43,10 @@ function ModelField({ provider, saved = "" }: { provider: ProviderInfo; saved?: 
           onChange={(e) => setModel(e.target.value)}
         >
           <option value="">CLI default</option>
-          {saved && !models.includes(saved) && <option value={saved}>{saved}</option>}
-          {models.map((id) => (
-            <option key={id} value={id}>{id}</option>
+          {Array.from(options, (id) => (
+            <option key={id} value={id}>
+              {id}
+            </option>
           ))}
           <option value={custom}>Custom model…</option>
         </select>
@@ -49,7 +54,15 @@ function ModelField({ provider, saved = "" }: { provider: ProviderInfo; saved?: 
       {model === custom && (
         <label className="col-span-2">
           Model ID
-          <input name="model" autoFocus required defaultValue={saved} autoComplete="off" spellCheck={false} />
+          <input
+            name="model"
+            autoFocus
+            required
+            pattern=".*\S.*"
+            defaultValue={saved}
+            autoComplete="off"
+            spellCheck={false}
+          />
         </label>
       )}
       {status && status.state !== "ready" && (
