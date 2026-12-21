@@ -2,7 +2,7 @@ import { executorDraft } from "../web/market/mcpServerForm.ts";
 import Database from "better-sqlite3";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { MAX_BOT_NOTES_CHARS, type BotFolder } from "../shared/bots.ts";
 import {
@@ -324,6 +324,13 @@ it("creates a folder in app storage for a named project and shares it with the p
   expect(readFileSync(file, "utf8")).toBe("saved work");
   const next = await add<Project>("projects", { name });
   expect(next.cwd).not.toBe(project.cwd);
+});
+
+it("keeps whole Unicode characters when shortening workspace directory names", async () => {
+  const { add } = start();
+  const prefix = "a".repeat(47) + "𠀀";
+  const project = await add<Project>("projects", { name: prefix + "more" });
+  expect(basename(project.cwd).startsWith(prefix + "-")).toBe(true);
 });
 
 it("does not fall back to another directory when app storage is unavailable", async () => {

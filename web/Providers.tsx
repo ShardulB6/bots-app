@@ -6,6 +6,8 @@ import { joinCommandLine, splitCommandLine } from "./market/mcpServerForm.ts";
 
 function useStatus(provider: ProviderInfo, refresh = 0) {
   const [status, setStatus] = useState<ProviderStatus>();
+  // Workspace reloads replace provider objects even when their commands haven't changed.
+  const command = JSON.stringify(provider.command);
   useEffect(() => {
     let current = true;
     setStatus(undefined);
@@ -19,7 +21,7 @@ function useStatus(provider: ProviderInfo, refresh = 0) {
     return () => {
       current = false;
     };
-  }, [provider, refresh]);
+  }, [provider.id, command, refresh]);
   return status;
 }
 

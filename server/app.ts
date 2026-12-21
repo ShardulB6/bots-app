@@ -44,7 +44,8 @@ export function createApp(
   const app = new Hono();
   function createWorkspace(name: string) {
     // Names are display text, never paths. A reused name gets a fresh directory.
-    const prefix = name.replace(/[^\p{L}\p{N}_-]+/gu, "-").slice(0, 48);
+    const safeName = name.replace(/[^\p{L}\p{N}_-]+/gu, "-");
+    const prefix = Array.from(safeName).slice(0, 48).join("");
     try {
       mkdirSync(workspacesDir, { recursive: true, mode: 0o700 });
       return mkdtempSync(resolve(workspacesDir, prefix + "-"));

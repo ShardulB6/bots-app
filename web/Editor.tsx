@@ -44,6 +44,7 @@ function FolderChoice({
           <input
             name="cwd"
             required
+            pattern=".*\S.*"
             placeholder="~/work/my-project"
             spellCheck={false}
             className="font-mono text-sm!"
