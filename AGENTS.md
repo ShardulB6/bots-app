@@ -49,7 +49,8 @@ here. Do not copy its architecture (Effect, event sourcing, contracts packages, 
 
 - `pnpm dev` starts the server and Vite together at http://localhost:4321.
 - `pnpm test` runs Vitest. `pnpm typecheck` runs `tsc --noEmit`.
-- Data lives in `./data/` (git-ignored). Delete it to start fresh.
+- Data lives in `./data/` (git-ignored). Back up `data/workspaces/` before
+  resetting data or removing a worktree. It can contain project files.
 
 ## Rules
 

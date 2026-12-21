@@ -17,7 +17,43 @@ export type Editor =
   | { kind: "notes"; bot: ChatBot }
   | { kind: "move"; bot: ChatBot }
   | { kind: "project"; item?: Project }
-  | { kind: "folder"; project: Project; item?: BotFolder };
+  | { kind: "folder"; project: Project; parent?: BotFolder; item?: BotFolder };
+
+function FolderChoice({
+  existing,
+  change,
+}: {
+  existing: boolean;
+  change: (existing: boolean) => void;
+}) {
+  return (
+    <>
+      <label>
+        Working folder
+        <select
+          value={existing ? "existing" : "app"}
+          onChange={(e) => change(e.target.value === "existing")}
+        >
+          <option value="app">Create in app storage</option>
+          <option value="existing">Use existing folder</option>
+        </select>
+      </label>
+      {existing && (
+        <label>
+          Folder path
+          <input
+            name="cwd"
+            required
+            pattern=".*\S.*"
+            placeholder="~/work/my-project"
+            spellCheck={false}
+            className="font-mono text-sm!"
+          />
+        </label>
+      )}
+    </>
+  );
+}
 
 function Location({
   data,
@@ -28,8 +64,9 @@ function Location({
   data: Workspace;
   value: string;
   change: (id: string) => void;
-  cwd: string;
+  cwd?: string;
 }) {
+  const [existing, setExisting] = useState(false);
   const folder = data.folders.find((f) => f.id === value);
   const project = data.projects.find((p) => p.id === (folder?.projectId ?? value));
   return (
@@ -47,37 +84,48 @@ function Location({
               <optgroup key={p.id} label={p.name}>
                 <option value={p.id}>{p.name}</option>
                 {data.folders
-                  .filter((f) => f.projectId === p.id)
-                  .map((f) => (
+                  .filter((f) => f.projectId === p.id && !f.parentId)
+                  .flatMap((f) => [
                     <option value={f.id} key={f.id}>
                       {p.name} / {f.name}
-                    </option>
-                  ))}
+                    </option>,
+                    ...data.folders
+                      .filter((child) => child.parentId === f.id)
+                      .map((child) => (
+                        <option value={child.id} key={child.id}>
+                          {p.name} / {f.name} / {child.name}
+                        </option>
+                      )),
+                  ])}
               </optgroup>
             ))}
           </select>
         </label>
       )}
-      <label>
-        Working folder
-        <div className="relative">
-          <div className="absolute top-3 left-3 text-stone-500">
-            <Icon name="folder" />
+      {!project && cwd === undefined ? (
+        <FolderChoice existing={existing} change={setExisting} />
+      ) : (
+        <label>
+          Working folder
+          <div className="relative">
+            <div className="absolute top-3 left-3 text-stone-500">
+              <Icon name="folder" />
+            </div>
+            <input
+              name="cwd"
+              placeholder="~/work/my-project"
+              required
+              pattern=".*\S.*"
+              defaultValue={project?.cwd ?? cwd}
+              key={project?.id ?? cwd}
+              readOnly={!!project}
+              spellCheck={false}
+              title={project?.cwd}
+              className="pl-10! font-mono text-[13px]! read-only:bg-stone-100 read-only:text-stone-600"
+            />
           </div>
-          <input
-            name="cwd"
-            placeholder="~/work/my-project"
-            required
-            pattern=".*\S.*"
-            defaultValue={project?.cwd ?? cwd}
-            key={project?.id ?? "unfiled"}
-            readOnly={!!project}
-            spellCheck={false}
-            title={project?.cwd}
-            className="pl-10! font-mono text-[13px]! read-only:bg-stone-100 read-only:text-stone-600"
-          />
-        </div>
-      </label>
+        </label>
+      )}
     </>
   );
 }
@@ -166,11 +214,10 @@ export function BotForm({
             if (projectOf(id) !== projectOf(location)) setMembers([]);
             change(id);
           }}
-          cwd={lead?.cwd ?? ""}
+          cwd={group ? (lead?.cwd ?? "") : undefined}
         />
         <p className="-mt-2 text-xs text-stone-500">
-          {!location && !group && "Choose an existing folder. "}Bots can edit files and run commands
-          here.
+          Bots can edit files and run commands here.
           {!location && group && " Unfiled groups default to the lead’s working folder."}
         </p>
         {group ? (
@@ -294,17 +341,20 @@ export function Organize({
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [existing, setExisting] = useState(false);
   const [location, setLocation] = useState(
     editor.kind === "move" ? (editor.bot.folderId ?? editor.bot.projectId ?? "") : "",
   );
   const item = editor.kind !== "move" ? editor.item : undefined;
-  let title = editor.kind === "project" ? "Add project" : "New folder";
-  let action = editor.kind === "project" ? "Add project" : "Create folder";
+  const label =
+    editor.kind === "folder" && (editor.parent || editor.item?.parentId) ? "subfolder" : editor.kind;
+  let title = editor.kind === "project" ? "Add project" : `New ${label}`;
+  let action = editor.kind === "project" ? "Add project" : `Create ${label}`;
   if (editor.kind === "move") {
     title = `Move ${editor.bot.name}`;
     action = "Move bot";
   } else if (item) {
-    title = removing ? `Remove ${item.name}?` : `Manage ${editor.kind}`;
+    title = removing ? `Remove ${item.name}?` : `Manage ${label}`;
     action = removing ? "Remove" : "Save";
   }
   async function submit(e: FormEvent<HTMLFormElement>) {
@@ -319,7 +369,10 @@ export function Organize({
       } else if (item) {
         await api(`${editor.kind}s/${item.id}/${removing ? "remove" : "rename"}`, body);
       } else {
-        if (editor.kind === "folder") body.projectId = editor.project.id;
+        if (editor.kind === "folder") {
+          body.projectId = editor.project.id;
+          if (editor.parent) body.parentId = editor.parent.id;
+        }
         const result = await api<{ id: string }>(editor.kind + "s", body);
         added = result.id;
       }
@@ -338,7 +391,7 @@ export function Organize({
         <p className="text-sm text-stone-600">
           {editor.kind === "project"
             ? "Bots will move to Unfiled and keep their working directories. Files on disk will stay untouched."
-            : "Bots will move to the top level of this project."}{" "}
+            : "Bots and any subfolders will move up one level."}{" "}
           All chats will be kept.
         </p>
       ) : editor.kind === "move" ? (
@@ -351,34 +404,35 @@ export function Organize({
       ) : editor.kind === "project" ? (
         <>
           <label>
-            Project directory
-            <input
-              name="cwd"
-              required
-              readOnly={!!item}
-              defaultValue={editor.item?.cwd}
-              placeholder="~/work/my-project"
-              spellCheck={false}
-              className="font-mono text-sm! read-only:bg-stone-100"
-            />
-          </label>
-          <label>
-            Project name {!item && <span>Optional</span>}
+            Project name {existing && <span>Optional</span>}
             <input
               name="name"
               defaultValue={item?.name}
-              required={!!item}
-              placeholder="Use directory name"
+              required={!existing}
+              placeholder={existing ? "Use directory name" : "e.g. Orbit"}
             />
           </label>
+          {editor.item ? (
+            <label>
+              Project directory
+              <input
+                readOnly
+                value={editor.item.cwd}
+                className="font-mono text-sm! read-only:bg-stone-100"
+              />
+            </label>
+          ) : (
+            <FolderChoice existing={existing} change={setExisting} />
+          )}
         </>
       ) : (
         <>
           <p className="text-sm text-stone-500">
-            Organize bots in {editor.project.name}. They’ll still run in the project directory.
+            Organize bots in {editor.project.name}{editor.parent && ` / ${editor.parent.name}`}.
+            They’ll still run in the project directory.
           </p>
           <label>
-            Folder name
+            {label === "subfolder" ? "Subfolder name" : "Folder name"}
             <input name="name" required defaultValue={item?.name} placeholder="e.g. Design" />
           </label>
         </>
@@ -394,7 +448,7 @@ export function Organize({
               setError("");
             }}
           >
-            Remove {editor.kind}
+            Remove {label}
           </button>
         )}
         <button className="button" type="button" onClick={cancel}>

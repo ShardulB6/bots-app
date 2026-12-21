@@ -14,9 +14,12 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
 
 - **Bot** — a name, a role prompt, a provider (which CLI) and model, an avatar,
   and a working folder. Each bot has one ongoing chat. "New chat" archives the old one.
-- **Project** — a folder on disk. Bots live inside a project (or unfiled) and
-  run in that folder.
+- **Project** — a folder on disk shared by its bots. Each new project or
+  unfiled bot gets a fresh folder in `data/workspaces/` by default. You can
+  choose an existing folder instead. Removing a project keeps its files.
 - **Folder** — an optional group of bots inside a project, just for organizing.
+  Folders can have one level of subfolders. Removing a folder moves its bots
+  and subfolders up one level.
 - **Group chat** — a bot made of other bots. The first member leads: it gets the
   message, can hand parts to the other members, and reports back.
 - **Notes** — each bot has one Markdown notes file it can read and rewrite
