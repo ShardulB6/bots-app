@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   groupMembers,
+  scheduleLabel,
   type ChatBot,
   type Schedule,
   type ArchiveEntry,
@@ -241,7 +242,7 @@ function ScheduleCard({
         <Icon name="clock" />
         <div className="min-w-0 flex-1">
           <p className="font-medium">
-            {schedule.dailyAt ? `Daily at ${schedule.dailyAt}` : `Every ${schedule.everyHours} hours`}
+            {scheduleLabel(schedule)}
           </p>
           <p className="text-xs leading-5 text-stone-500">Next: {next}</p>
           <p
@@ -249,6 +250,9 @@ function ScheduleCard({
             title={schedule.message}
           >
             {schedule.message}
+          </p>
+          <p className="mt-2 text-xs leading-5 text-stone-500">
+            If a run asks for permission, it is denied after five minutes without an answer.
           </p>
         </div>
       </div>
@@ -378,10 +382,7 @@ function Chat({
           <span className="hidden sm:inline">New chat</span>
         </button>
       </header>
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row-reverse">
-        {bot.schedule && (
-          <ScheduleCard schedule={bot.schedule} busy={busy} cancel={() => action("schedule/cancel")} />
-        )}
+      <div className="flex min-h-0 flex-1 flex-col-reverse lg:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {turns.length ? (
             <Messages bot={speaker} turns={turns} />
@@ -457,6 +458,9 @@ function Chat({
             </form>
           </div>
         </div>
+        {bot.schedule && (
+          <ScheduleCard schedule={bot.schedule} busy={busy} cancel={() => action("schedule/cancel")} />
+        )}
       </div>
     </main>
   );

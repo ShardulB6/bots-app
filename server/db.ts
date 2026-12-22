@@ -145,6 +145,9 @@ export function openDb(filename: string) {
         dailyAt = excluded.dailyAt, nextRun = excluded.nextRun`,
       ).run(botId, message, everyHours ?? null, dailyAt ?? null, nextRun);
     },
+    moveNextRun(botId: string, nextRun: number) {
+      db.prepare("UPDATE schedules SET nextRun = ? WHERE botId = ?").run(nextRun, botId);
+    },
     cancelSchedule(botId: string) {
       db.prepare("UPDATE schedules SET nextRun = NULL WHERE botId = ?").run(botId);
     },
