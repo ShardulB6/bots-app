@@ -649,12 +649,16 @@ it("switches a lead and its groups together without passing old session IDs to a
   const group = await add<ChatBot>("bots", { name: "Crew", members: [lead.id] });
   for (const bot of [lead, group]) db.setSession(db.currentChat(bot.id)!.id, "old");
   const chatId = db.currentChat(group.id)!.id;
+  await add("market", { draft: executorDraft("cli"), botIds: null });
+  db.approveServers(chatId, db.servers());
   const past = db.start(chatId, "private to the first provider");
   db.save({ ...past, status: "done" });
   const change = "/" + lead.id + "/provider";
   expect((await post(change, { provider: "fake", model: "new" })).status).toBe(204);
   expect(db.currentChat(group.id)?.sessionId).toBe("old");
+  expect(db.approvedServers(chatId)).toEqual(["executor"]);
   expect((await post(change, { provider: "other", model: "test2" })).status).toBe(204);
+  expect(db.approvedServers(chatId)).toEqual([]);
   for (const bot of db.bots()) {
     expect(bot).toMatchObject({ provider: "other", model: "test2" });
     expect(db.currentChat(bot.id)?.sessionId).toBeNull();
@@ -929,6 +933,9 @@ it("keeps members in their project and resets context only when the lead or dire
   const group = await add<ChatBot>("bots", { name: "Crew", members: [a.id, b.id] });
   const chat = db.currentChat(a.id)!;
   const groupChat = db.currentChat(group.id)!;
+  await add("market", { draft: executorDraft("cli"), botIds: null });
+  db.approveServers(groupChat.id, db.servers());
+  db.approveServers(chat.id, db.servers());
   db.setSession(groupChat.id, "old-lead");
   db.setSession(chat.id, "old");
   db.save({ ...db.start(chat.id, "past"), status: "done" });
@@ -940,7 +947,10 @@ it("keeps members in their project and resets context only when the lead or dire
     post("/" + group.id + "/settings", { name: "Crew", role: "", members });
   expect((await settings([b.id])).status).toBe(200);
   expect(db.currentChat(group.id)?.sessionId).toBeNull();
+  expect(db.approvedServers(groupChat.id)).toEqual([]);
+  expect(db.approvedServers(chat.id)).toEqual(["executor"]);
   expect((await move(a, { projectId: project.id })).status).toBe(200);
+  expect(db.approvedServers(chat.id)).toEqual([]);
   expect((await settings([a.id])).status).toBe(400);
   expect(db.currentChat(a.id)?.sessionId).toBeNull();
   expect(db.history(chat.id, true)).toEqual([]);
@@ -995,6 +1005,7 @@ it("offers one-time approvals and rejects pending requests on Stop", async () =>
   expect(first).toMatchObject({ bot: "Atlas", cwd: bot.cwd, title: "Shell", input: { command: "pwd" } });
   const path = "approvals/" + first.id;
   expect((await request(path, { allow: "yes" })).status).toBe(400);
+  expect((await request(path, { allow: true, forChat: true })).status).toBe(400);
   expect((await request(path, { allow: true })).status).toBe(204);
   expect((await request(path, { allow: true })).status).toBe(404);
   expect((await snapshot()).approvals[0].title).toBe("Other");
@@ -1005,6 +1016,66 @@ it("offers one-time approvals and rejects pending requests on Stop", async () =>
     running: [],
     history: [{ status: "stopped" }],
   });
+});
+
+it("remembers only approved Market servers in the current chat across restarts", async () => {
+  const file = join(tempDirectory(), "chat.sqlite");
+  let server = start(file);
+  const bot = await server.create();
+  const other = await server.create("Scout");
+  const decisions: string[][] = [];
+  async function turn(id = bot.id) {
+    server.run.mockImplementationOnce(async (req) => {
+      decisions.push(await req.approveMarket!());
+    });
+    expect((await server.post("/" + id + "/messages", { prompt: "hi" })).status).toBe(202);
+    const snapshot: Snapshot = await (await server.app.request("/api/snapshot")).json();
+    return snapshot.approvals[0];
+  }
+  const answer = async (id: string, allow: boolean, forChat = false) => {
+    const result = await server.request("approvals/" + id, { allow, forChat });
+    expect(result.status).toBe(204);
+  };
+  await server.request("market", { draft: executorDraft("cli"), botIds: null });
+  const first = await turn();
+  expect(first).toMatchObject({ canAllowForChat: true, input: ["executor"] });
+  await answer(first.id, true);
+  await answer((await turn()).id, true, true);
+  server.close();
+  server = start(file);
+  expect(await turn()).toBeUndefined();
+  expect(decisions).toEqual([["executor"], ["executor"], ["executor"]]);
+  await answer((await turn(other.id)).id, false);
+  expect(decisions.at(-1)).toEqual([]);
+
+  const draft = { ...executorDraft("cli"), name: "docs", commandLine: "docs" };
+  await server.request("market", { draft, botIds: null });
+  const added = await turn();
+  expect(added.input).toEqual(["docs"]);
+  await answer(added.id, false);
+  expect(decisions.at(-1)).toEqual(["executor"]);
+  await server.request("market/docs/remove");
+  await server.post("/" + bot.id + "/new");
+  const fresh = await turn();
+  expect(fresh.input).toEqual(["executor"]);
+  await answer(fresh.id, false);
+});
+
+it("revokes saved Market approvals on edits and ignores stale grants", async () => {
+  const { db, request, create } = start();
+  const chat = db.currentChat((await create()).id)!;
+  await request("market", { draft: executorDraft("cli"), botIds: null });
+  const original = db.servers();
+  db.approveServers(chat.id, original);
+  expect(db.approvedServers(chat.id)).toEqual(["executor"]);
+  await request("market", { previous: "executor", draft: executorDraft("app"), botIds: null });
+  expect(db.approvedServers(chat.id)).toEqual([]);
+  db.approveServers(chat.id, original);
+  expect(db.approvedServers(chat.id)).toEqual([]);
+  db.approveServers(chat.id, db.servers());
+  await request("market/executor/enabled", { enabled: false });
+  await request("market/executor/enabled", { enabled: true });
+  expect(db.approvedServers(chat.id)).toEqual([]);
 });
 
 it("recovers streamed chunks on restart and opens only archived chats in the archive", async () => {

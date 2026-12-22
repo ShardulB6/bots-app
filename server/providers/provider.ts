@@ -9,6 +9,8 @@ export interface TurnRequest {
   systemPrompt: string;
   mcpUrl: string;
   mcpServers?: TurnServers;
+  /** For providers that must authorize entire servers before starting a turn. */
+  approveMarket?: () => Promise<string[]>;
   prompt: string;
   sessionId: string | null;
   history?: () => Turn[];

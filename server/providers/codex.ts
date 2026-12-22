@@ -105,7 +105,7 @@ export const codex: Provider = {
       models: catalog.filter((m) => m.visibility === "list").map((m) => m.slug),
     };
   },
-  async run({ cwd, prompt, model, sessionId, systemPrompt, mcpUrl, mcpServers, approve }, emit, signal) {
+  async run({ cwd, prompt, model, sessionId, systemPrompt, mcpUrl, mcpServers, approveMarket }, emit, signal) {
     const args = ["exec", "--sandbox", "workspace-write"];
     if (sessionId) args.push("resume");
     args.push(
@@ -120,16 +120,11 @@ export const codex: Provider = {
       "-c",
       'mcp_servers.bots.default_tools_approval_mode="approve"',
     );
-    // exec cannot ask mid-turn. Limit the grant to the configured servers for this invocation.
+    // exec cannot ask mid-turn. Only enable servers approved for this invocation.
     const market = Object.entries(mcpServers ?? {});
-    const allowed =
-      market.length &&
-      (await approve?.(
-        "all tools on these Market servers for this turn",
-        market.map(([name]) => name),
-      ));
+    const allowed = market.length ? await approveMarket?.() : [];
     for (const [name, t] of market) {
-      if (!allowed) {
+      if (!allowed?.includes(name)) {
         args.push("-c", `mcp_servers.${name}={enabled=false,url="http://127.0.0.1"}`);
         continue;
       }

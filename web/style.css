@@ -120,3 +120,73 @@ label textarea {
 .choice {
   @apply flex items-center gap-2 rounded-xl border border-stone-200 px-3 py-2 text-sm enabled:hover:bg-stone-50 aria-pressed:border-stone-500 aria-pressed:bg-stone-100;
 }
+
+.reply {
+  & > * + *,
+  & blockquote > * + * {
+    @apply mt-3;
+  }
+  & :is(h1, h2, h3, h4, h5, h6) {
+    @apply text-base leading-snug font-semibold tracking-tight;
+  }
+  & :is(h1, h2, h3, h4, h5, h6):not(:first-child) {
+    @apply mt-6;
+  }
+  & h1 {
+    @apply text-xl;
+  }
+  & h2 {
+    @apply text-lg;
+  }
+  & strong {
+    @apply font-semibold;
+  }
+  & a {
+    @apply font-medium text-blue-700 underline decoration-current/40 underline-offset-3 hover:decoration-current;
+  }
+  & :is(ul, ol) {
+    @apply pl-6;
+  }
+  & ul {
+    @apply list-disc;
+  }
+  & ol {
+    @apply list-decimal;
+  }
+  & li {
+    @apply pl-1 marker:font-medium marker:text-stone-500;
+  }
+  & li + li,
+  & li > :is(p, ul, ol, pre):not(:first-child) {
+    @apply mt-2;
+  }
+  & blockquote {
+    @apply border-l-3 border-stone-300 pl-4 text-stone-600;
+  }
+  & hr {
+    @apply my-5 border-stone-200;
+  }
+  & :not(pre) > code {
+    @apply rounded-md bg-stone-100 px-1.5 py-0.5 text-[0.9em];
+  }
+  & pre {
+    @apply overflow-x-auto rounded-xl border border-stone-200 bg-stone-50 p-4 text-sm leading-6;
+  }
+  & table {
+    @apply w-full text-left text-sm leading-6;
+    overflow-wrap: normal;
+  }
+  & th,
+  & td {
+    @apply px-3 py-2 align-top;
+  }
+  & th {
+    @apply bg-stone-100 font-semibold;
+  }
+  & td {
+    @apply border-t border-stone-200;
+  }
+}
+:root.dark .reply a {
+  @apply text-blue-300;
+}

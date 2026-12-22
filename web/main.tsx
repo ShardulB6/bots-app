@@ -15,6 +15,7 @@ import { Icon } from "./Icon.tsx";
 import { BotSettings } from "./bots/BotSettings.tsx";
 import { AvatarEditor } from "./bots/AvatarPicker.tsx";
 import { ChatTabs } from "./ChatTabs.tsx";
+import { Reply } from "./Reply.tsx";
 import { openTab, closeTab, restoreTabs, type Tabs } from "./tabs.ts";
 import { Market } from "./market/Market.tsx";
 import { Sidebar } from "./Sidebar.tsx";
@@ -76,9 +77,7 @@ function Messages({ bot, turns, archived = false }: { bot: Bot; turns: Turn[]; a
             <div className="mt-2 space-y-3">
               {turn.parts.map((part, i) =>
                 part.type === "text" ? (
-                  <p className="whitespace-pre-wrap" key={i}>
-                    {part.text}
-                  </p>
+                  <Reply key={i} text={part.text} />
                 ) : (
                   <ToolDetails key={i} name={part.name} input={part.input} />
                 ),
@@ -259,7 +258,7 @@ function Chat({
   }
 
   return (
-    <main className="flex min-w-0 flex-1 flex-col">
+    <main className="flex min-h-0 min-w-0 flex-1 flex-col">
       <header className="flex items-center gap-2 border-b border-stone-200 px-3 py-4 sm:gap-3 sm:px-5">
         {bot.members ? (
           <BotAvatar bot={bot} members={members} working={working} />

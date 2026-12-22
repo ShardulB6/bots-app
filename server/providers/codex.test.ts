@@ -17,11 +17,11 @@ it.each([null, "saved"])(
     });
     spawn.mockReturnValueOnce(child);
     const { signal } = new AbortController();
-    const approve = vi.fn(async () => true);
+    const approveMarket = vi.fn(async () => ["docs", "local"]);
     const run = codex.run(
       {
         cwd: "/project",
-        approve,
+        approveMarket,
         model: "local",
         sessionId,
         systemPrompt: 'Role\n"Notes"',
@@ -36,7 +36,7 @@ it.each([null, "saved"])(
       signal,
     );
     await Promise.resolve();
-    expect(approve).toHaveBeenCalledWith(expect.stringContaining("this turn"), ["docs", "local"]);
+    expect(approveMarket).toHaveBeenCalledOnce();
     expect(spawn).toHaveBeenLastCalledWith(
       "codex",
       [
@@ -166,8 +166,9 @@ it("disables declined Market servers without passing credentials or losing the b
       mcpUrl: "http://127.0.0.1:4321/api/mcp/turn",
       mcpServers: {
         docs: { type: "http", url: "https://example.org", headers: { Authorization: "private" } },
+        executor: { type: "stdio", command: "executor", args: ["mcp"], env: {} },
       },
-      approve: async () => false,
+      approveMarket: async () => ["executor"],
     },
     () => {},
     new AbortController().signal,
@@ -176,6 +177,7 @@ it("disables declined Market servers without passing credentials or losing the b
   const args = spawn.mock.lastCall![1] as string[];
   expect(args).toContain('mcp_servers.bots.default_tools_approval_mode="approve"');
   expect(args.find((a) => a.startsWith("mcp_servers.docs="))).toContain("enabled=false");
+  expect(args.find((a) => a.startsWith("mcp_servers.executor="))).toContain('command="executor"');
   expect(args.join(" ")).not.toMatch(/private|example.org/);
   child.stdout.write('{"type":"turn.completed"}\n');
   child.emit("close", 0);
