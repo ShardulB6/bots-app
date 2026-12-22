@@ -11,7 +11,6 @@ import {
   type Approval,
   botRemoval,
   groupCandidates,
-  MAX_SCHEDULED_RUNS,
   type ChatBot,
   type ChatEvent,
 } from "../shared/chat.ts";
@@ -22,7 +21,7 @@ import { botMcp, type McpRequest } from "./botMcp.ts";
 import { botPrompt } from "./botPrompt.ts";
 import type { openDb } from "./db.ts";
 import { botNotes, InvalidNotes } from "./notes.ts";
-import { isQuiet, nextRun, parseSchedule, postponed } from "./schedules.ts";
+import { nextRun, parseSchedule } from "./schedules.ts";
 import { acp } from "./providers/acp.ts";
 import { SessionUnavailable, type Provider } from "./providers/provider.ts";
 
@@ -590,16 +589,9 @@ export function createApp(
   // Runs missed while the app was closed or the bot was busy collapse into one.
   function runDue(now = Date.now()) {
     const bots = db.bots();
-    const due = bots
-      .flatMap((bot) => (bot.schedule ? [{ bot, schedule: bot.schedule }] : []))
-      .filter(({ bot, schedule }) => schedule.nextRun <= now && !running.has(bot.id))
-      .sort((a, b) => a.schedule.nextRun - b.schedule.nextRun);
-    for (const { bot, schedule } of due) {
-      if (isQuiet(now) || db.scheduledRunsOn(now) >= MAX_SCHEDULED_RUNS) {
-        db.postponeSchedule(bot.id, postponed(schedule, now, db.lastScheduledRun(bot.id)));
-        workspaceChanged();
-        continue;
-      }
+    for (const bot of bots) {
+      const { schedule } = bot;
+      if (!schedule || schedule.nextRun > now || running.has(bot.id)) continue;
       // Advance first, so a failing run waits its turn instead of retrying.
       db.scheduleRan(bot.id, now, nextRun(schedule, now, now));
       workspaceChanged();

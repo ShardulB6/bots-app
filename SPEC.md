@@ -27,8 +27,7 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
 
 - **Schedule** — ask a bot to do something regularly ("check my email every
   5 hours", "every day at 9:00") and, once I confirm, the app sends it that
-  message in its chat. One per bot, at least 5 hours apart, only from
-  7:00 to 22:00, and at most 6 runs a day across all bots: no 24/7 checkers.
+  message in its chat. One per bot, at least 5 hours apart: no 24/7 checkers.
   Runs only while the app is open; missed runs collapse into one.
 
 ## Screens
