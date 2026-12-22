@@ -20,6 +20,7 @@ import { Reply } from "./Reply.tsx";
 import { openTab, closeTab, restoreTabs, type Tabs } from "./tabs.ts";
 import { Market } from "./market/Market.tsx";
 import { Sidebar } from "./Sidebar.tsx";
+import { SidebarResizer } from "./SidebarResizer.tsx";
 import { BotForm, NotesEditor, Organize, type Editor } from "./Editor.tsx";
 import { Providers, ChangeProvider } from "./Providers.tsx";
 import { api } from "./api.ts";
@@ -593,7 +594,7 @@ function App() {
         />
       )}
       <aside
-        className={`${menu ? "fixed inset-y-0 left-0 z-20 flex" : "hidden"} w-72 shrink-0 flex-col border-r border-stone-200 bg-stone-50 p-4 md:static md:flex`}
+        className={`${menu ? "fixed inset-y-0 left-0 z-20 flex" : "hidden"} @container w-72 shrink-0 flex-col border-r border-stone-200 bg-stone-50 p-4 md:relative md:flex md:w-[var(--sidebar,18rem)] md:max-w-[50vw]`}
       >
         <div className="flex items-center justify-between px-1 py-1">
           <Brand />
@@ -613,9 +614,14 @@ function App() {
               <Icon name="group" />
             </button>
           )}
-          <button className="button px-2.5! py-2!" onClick={() => edit({ kind: "bot", location: "" })}>
+          <button
+            className="button px-2.5! py-2!"
+            aria-label="New bot"
+            title="New bot"
+            onClick={() => edit({ kind: "bot", location: "" })}
+          >
             <Icon name="add" />
-            New bot
+            <span className="hidden @min-[15.5rem]:inline">New bot</span>
           </button>
         </div>
         <Sidebar
@@ -631,6 +637,7 @@ function App() {
             setCollapsed((ids) => (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]))
           }
         />
+        <SidebarResizer />
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-13 shrink-0 items-center gap-2 border-b border-stone-200 bg-stone-50 pr-3">
