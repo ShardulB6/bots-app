@@ -27,6 +27,11 @@ export interface Workspace {
 
 /** The shortest gap between scheduled runs. Shorter ones would amount to 24/7 checking. */
 export const MIN_SCHEDULE_HOURS = 5;
+/** Scheduled runs start only from 07:00 until 22:00, local time. */
+export const SCHEDULE_OPENS = 7;
+export const SCHEDULE_CLOSES = 22;
+/** Scheduled runs per day, shared by every bot, so staggered bots cannot check nonstop. */
+export const MAX_SCHEDULED_RUNS = 6;
 
 /** A message the app sends to a bot's chat on a timer. Has either everyHours or dailyAt. */
 export interface Schedule {

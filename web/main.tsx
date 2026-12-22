@@ -2,6 +2,8 @@ import { memo, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   groupMembers,
+  SCHEDULE_CLOSES,
+  SCHEDULE_OPENS,
   type ChatBot,
   type Schedule,
   type ArchiveEntry,
@@ -226,7 +228,7 @@ function ScheduleBar({ schedule, cancel }: { schedule: Schedule; cancel: () => v
     >
       <p className="min-w-0 flex-1 truncate" title={schedule.message}>
         <strong>
-          {schedule.dailyAt ? `Daily at ${schedule.dailyAt}` : `Every ${schedule.everyHours} hours`}
+          {schedule.dailyAt ? `Daily at ${schedule.dailyAt}` : `Every ${schedule.everyHours} hours, ${SCHEDULE_OPENS}:00–${SCHEDULE_CLOSES}:00`}
         </strong>
         <span className="text-stone-500">
           {" "}

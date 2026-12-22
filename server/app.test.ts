@@ -17,7 +17,7 @@ import {
 import { createApp } from "./app.ts";
 import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL, BOT_SCHEDULE_TOOL } from "./botPrompt.ts";
 import { openDb } from "./db.ts";
-import { nextRun } from "./schedules.ts";
+import { nextRun, postponed } from "./schedules.ts";
 import { fake } from "./providers/fake.ts";
 import { SessionUnavailable } from "./providers/provider.ts";
 
@@ -1209,6 +1209,8 @@ it("allows renaming and repairing an existing cross-project group", async () => 
 
 it("confirms, runs, persists and cancels a schedule without allowing 24/7 checking", async () => {
   const HOUR = 3_600_000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(new Date(2026, 5, 1, 8).getTime());
+  cleanup.push(() => clock.mockRestore());
   const filename = join(tempDirectory(), "bots.sqlite");
   const { app, db, run, create, post, request, runDue, close } = start(filename);
   const bot = await create();
@@ -1225,6 +1227,8 @@ it("confirms, runs, persists and cancels a schedule without allowing 24/7 checki
     { message: "Check", everyHours: 0 },
     { message: "Check", everyHours: 5.5 },
     { message: "Check", dailyAt: "25:00" },
+    { message: "Check", dailyAt: "06:59" },
+    { message: "Check", dailyAt: "22:00" },
     { message: "Check", everyHours: 5, dailyAt: "09:00" },
     { message: "Check" },
     { everyHours: 5 },
@@ -1283,4 +1287,37 @@ it("keeps daily schedules on local time and five hours after the last run", () =
   expect(nextRun(daily, at(1, 9), null)).toBe(at(2, 9));
   // Replacing or recreating a schedule cannot squeeze in an early run.
   expect(nextRun(daily, at(1, 8), at(1, 7))).toBe(at(2, 9));
+});
+
+it("stays quiet overnight and shares one daily limit across bots", async () => {
+  const at = (day: number, hour: number) => new Date(2026, 5, day, hour).getTime();
+  const every = { message: "Check", everyHours: 5 };
+  expect(nextRun(every, at(1, 16), null)).toBe(at(1, 21));
+  expect(nextRun(every, at(1, 17), null)).toBe(at(2, 7));
+  expect(nextRun(every, at(1, 23), null)).toBe(at(2, 7));
+  expect(postponed(every, at(2, 3), null)).toBe(at(2, 7));
+  expect(postponed({ message: "Check", dailyAt: "09:00" }, at(1, 23), null)).toBe(at(2, 9));
+
+  const { db, run, create, runDue } = start();
+  run.mockResolvedValue(undefined);
+  const bots: ChatBot[] = [];
+  for (let i = 0; i < 7; i++) {
+    const bot = await create(`Bot ${i}`);
+    db.setSchedule(bot.id, { ...every, nextRun: at(1, 20) - i });
+    bots.push(bot);
+  }
+  runDue(at(1, 23));
+  expect(run).not.toHaveBeenCalled();
+  expect(db.schedule(bots[0].id)!.nextRun).toBe(at(2, 7));
+
+  // The longest-waiting bots go first; the seventh waits until the next morning.
+  bots.forEach((bot, i) => db.postponeSchedule(bot.id, at(2, 7) - i));
+  runDue(at(2, 12));
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(6));
+  expect(db.lastScheduledRun(bots[0].id)).toBeNull();
+  expect(db.schedule(bots[0].id)!.nextRun).toBe(at(3, 7));
+  runDue(at(2, 21));
+  expect(run).toHaveBeenCalledTimes(6);
+  runDue(at(3, 7));
+  await vi.waitFor(() => expect(run.mock.calls.length).toBeGreaterThan(6));
 });

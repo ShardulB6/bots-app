@@ -47,6 +47,7 @@ export function openDb(filename: string) {
       botId TEXT PRIMARY KEY REFERENCES bots(id), message TEXT NOT NULL,
       everyHours INTEGER, dailyAt TEXT, nextRun INTEGER, lastRun INTEGER
     );
+    CREATE TABLE IF NOT EXISTS scheduledRuns (ranAt INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS chatsByBot ON chats(botId);
     CREATE INDEX IF NOT EXISTS turnsByChat ON turns(chatId);
     CREATE INDEX IF NOT EXISTS turnChunksByTurn ON turnChunks(turnId);
@@ -148,12 +149,26 @@ export function openDb(filename: string) {
     cancelSchedule(botId: string) {
       db.prepare("UPDATE schedules SET nextRun = NULL WHERE botId = ?").run(botId);
     },
-    scheduleRan(botId: string, lastRun: number, nextRun: number) {
+    postponeSchedule(botId: string, nextRun: number) {
+      db.prepare("UPDATE schedules SET nextRun = ? WHERE botId = ?").run(nextRun, botId);
+    },
+    scheduleRan: db.transaction((botId: string, lastRun: number, nextRun: number) => {
       db.prepare("UPDATE schedules SET lastRun = ?, nextRun = ? WHERE botId = ?").run(
         lastRun,
         nextRun,
         botId,
       );
+      // Counted apart from the bots, so deleting a bot does not free up runs.
+      db.prepare("INSERT INTO scheduledRuns (ranAt) VALUES (?)").run(lastRun);
+    }),
+    /** Scheduled runs by any bot on the same local day. */
+    scheduledRunsOn(time: number) {
+      const midnight = new Date(time).setHours(0, 0, 0, 0);
+      return db
+        .prepare<[number], { count: number }>(
+          "SELECT count(*) AS count FROM scheduledRuns WHERE ranAt >= ?",
+        )
+        .get(midnight)!.count;
     },
     servers,
     saveServer,
