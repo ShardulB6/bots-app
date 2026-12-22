@@ -14,6 +14,20 @@ it("formats summaries and keeps the full destination behind a readable link", ()
   expect(html).toContain(">Invite</a></li><li>Updates</li></ul>");
 });
 
+it("keeps local file paths visible without turning them into browser links", () => {
+  const html = render("[source](/home/me/web/main.tsx:42) and [doc](docs/a.md)");
+  expect(html).toContain("source <code>/home/me/web/main.tsx:42</code>");
+  expect(html).toContain("doc <code>docs/a.md</code>");
+  expect(html).not.toContain("href=");
+});
+
+it("uses the outer link for a badge without loading its image", () => {
+  const html = render("[![Build](https://example.com/badge.png)](https://example.com/build)");
+  expect(html).toContain('href="https://example.com/build"');
+  expect(html).toContain(">Build</a>");
+  expect(html).not.toMatch(/badge.png|<img/);
+});
+
 it("preserves code as literal text while the closing fence is still streaming", () => {
   const html = render("Run `test`\n\n```html\n<b>**example**</b>");
   expect(html).toContain("<code>test</code>");

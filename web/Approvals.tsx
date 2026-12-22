@@ -28,8 +28,12 @@ export function Approvals({ request }: { request: Approval }) {
           {JSON.stringify(request.input, null, 2)}
         </pre>
         <p className="mt-2 text-xs text-stone-600">
-          {request.canAllowForChat &&
-            "Chat access lasts until you start a new chat or disable the server in Market. "}
+          {request.canAllowForChat && (
+            <>
+              Access applies only to this chat and resets if you change the server, provider, working
+              folder or group lead. Disable the server in Market to revoke access.{" "}
+            </>
+          )}
           Unanswered requests are denied after five minutes.
         </p>
         {error && <p role="alert">{error}</p>}

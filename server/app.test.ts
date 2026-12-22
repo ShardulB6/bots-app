@@ -649,12 +649,16 @@ it("switches a lead and its groups together without passing old session IDs to a
   const group = await add<ChatBot>("bots", { name: "Crew", members: [lead.id] });
   for (const bot of [lead, group]) db.setSession(db.currentChat(bot.id)!.id, "old");
   const chatId = db.currentChat(group.id)!.id;
+  await add("market", { draft: executorDraft("cli"), botIds: null });
+  db.approveServers(chatId, db.servers());
   const past = db.start(chatId, "private to the first provider");
   db.save({ ...past, status: "done" });
   const change = "/" + lead.id + "/provider";
   expect((await post(change, { provider: "fake", model: "new" })).status).toBe(204);
   expect(db.currentChat(group.id)?.sessionId).toBe("old");
+  expect(db.approvedServers(chatId)).toEqual(["executor"]);
   expect((await post(change, { provider: "other", model: "test2" })).status).toBe(204);
+  expect(db.approvedServers(chatId)).toEqual([]);
   for (const bot of db.bots()) {
     expect(bot).toMatchObject({ provider: "other", model: "test2" });
     expect(db.currentChat(bot.id)?.sessionId).toBeNull();
@@ -929,6 +933,9 @@ it("keeps members in their project and resets context only when the lead or dire
   const group = await add<ChatBot>("bots", { name: "Crew", members: [a.id, b.id] });
   const chat = db.currentChat(a.id)!;
   const groupChat = db.currentChat(group.id)!;
+  await add("market", { draft: executorDraft("cli"), botIds: null });
+  db.approveServers(groupChat.id, db.servers());
+  db.approveServers(chat.id, db.servers());
   db.setSession(groupChat.id, "old-lead");
   db.setSession(chat.id, "old");
   db.save({ ...db.start(chat.id, "past"), status: "done" });
@@ -940,7 +947,10 @@ it("keeps members in their project and resets context only when the lead or dire
     post("/" + group.id + "/settings", { name: "Crew", role: "", members });
   expect((await settings([b.id])).status).toBe(200);
   expect(db.currentChat(group.id)?.sessionId).toBeNull();
+  expect(db.approvedServers(groupChat.id)).toEqual([]);
+  expect(db.approvedServers(chat.id)).toEqual(["executor"]);
   expect((await move(a, { projectId: project.id })).status).toBe(200);
+  expect(db.approvedServers(chat.id)).toEqual([]);
   expect((await settings([a.id])).status).toBe(400);
   expect(db.currentChat(a.id)?.sessionId).toBeNull();
   expect(db.history(chat.id, true)).toEqual([]);

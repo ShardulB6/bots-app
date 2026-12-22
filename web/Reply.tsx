@@ -1,11 +1,24 @@
 import { compiler } from "markdown-to-jsx";
-import { memo, type ComponentProps } from "react";
+import { createContext, memo, useContext, type ComponentProps } from "react";
+
+const InsideLink = createContext(false);
 
 function Link({ href, children, title }: ComponentProps<"a">) {
-  if (!href || !/^(https?:\/\/|mailto:)/i.test(href)) return children;
+  // A badge inside a link should use the outer destination.
+  if (useContext(InsideLink) || !href) return children;
+  const label = <InsideLink value={true}>{children}</InsideLink>;
+  if (!/^(https?:\/\/|mailto:)/i.test(href)) {
+    const scheme = /^([a-z][a-z\d+.-]*):/i.exec(href)?.[1];
+    if (scheme && scheme.length > 1 && scheme.toLowerCase() !== "file") return children;
+    return (
+      <>
+        {label} <code>{href}</code>
+      </>
+    );
+  }
   return (
     <a href={href} title={title} target="_blank" rel="noopener noreferrer">
-      {children}
+      {label}
     </a>
   );
 }
