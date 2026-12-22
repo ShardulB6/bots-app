@@ -183,3 +183,53 @@ it("disables declined Market servers without passing credentials or losing the b
   child.emit("close", 0);
   await run;
 });
+
+it("sends every Market server through the gate in a scheduled run", async () => {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+  });
+  spawn.mockReturnValueOnce(child);
+  const approveMarket = vi.fn(async () => ["docs", "local"]);
+  const run = codex.run(
+    {
+      cwd: "/project",
+      approveMarket,
+      model: "",
+      sessionId: null,
+      systemPrompt: "",
+      mcpUrl: "http://app/turn",
+      mcpServers: {
+        docs: { type: "http", url: "http://docs/mcp", headers: {} },
+        local: { type: "stdio", command: "local-server", args: [], env: {} },
+      },
+      prompt: "hi",
+      scheduled: true,
+    },
+    () => {},
+    new AbortController().signal,
+  );
+  const args: string[] = spawn.mock.lastCall![1];
+  expect(args[args.indexOf("--sandbox") + 1]).toBe("read-only");
+  expect(args).toContain('web_search="disabled"');
+  expect(args).toContain('approval_policy="never"');
+  // Called any other way, a held tool has the model poll, which spends tokens.
+  expect(args).toContain(
+    'features.code_mode.direct_only_tool_namespaces=["mcp__bots","mcp__docs","mcp__local"]',
+  );
+  // Earlier "Allow for this chat" answers don't count.
+  expect(approveMarket).not.toHaveBeenCalled();
+  for (const [name, target] of [
+    ["docs", "mcpStdio.ts"],
+    ["local", "local-server"],
+  ]) {
+    const config = args.find((arg) => arg.startsWith(`mcp_servers.${name}=`))!;
+    expect(config).toContain(`command=${JSON.stringify(process.execPath)}`);
+    expect(config).toContain(`mcpGate.ts","http://app/turn/approve","${name}"]`);
+    expect(config).toContain(target);
+  }
+  child.stdout.write('{"type":"turn.completed"}\n');
+  child.emit("close", 0);
+  await run;
+});

@@ -29,7 +29,8 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
   5 hours", "every day at 9:00") and, once I confirm, the app sends it that
   message in its chat. One per bot, at least 5 hours apart: no 24/7 checkers.
   Runs only while the app is open; missed runs collapse into one.
-  Runs still ask for permissions, which are denied if I am not there to answer.
+  A scheduled run waits, however long it takes, for me to see and approve each
+  action, even ones I allowed before. Only Claude Code and Codex bots can have one.
 
 ## Screens
 

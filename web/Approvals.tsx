@@ -14,6 +14,9 @@ export function Approvals({ request }: { request: Approval }) {
       setSaving(false);
     }
   }
+  const text = JSON.stringify(request.input, null, 2);
+  // An email is easier to check with its real line breaks.
+  const shown = request.waits ? text.replace(/(?<!\\)\\n/g, "\n") : text;
   return (
     <section
       aria-label="Permission request"
@@ -24,11 +27,11 @@ export function Approvals({ request }: { request: Approval }) {
           {request.wording?.heading ?? `${request.bot} wants to use ${request.title}`}
         </strong>
         <p className="my-1 text-xs text-stone-600">{request.cwd}</p>
-        {/* A schedule is shown in full above its button, so nothing in it can go unseen. */}
+        {/* Schedules and their actions are shown in full above the button, so nothing can go unseen. */}
         <pre
-          className={`${request.wording ? "" : "max-h-44 overflow-auto"} rounded-lg bg-white/80 p-2 text-xs whitespace-pre-wrap`}
+          className={`${request.wording || request.waits ? "" : "max-h-44 overflow-auto"} rounded-lg bg-white/80 p-2 text-xs whitespace-pre-wrap`}
         >
-          {request.wording ? String(request.input) : JSON.stringify(request.input, null, 2)}
+          {request.wording ? String(request.input) : shown}
         </pre>
         <p className="mt-2 text-xs text-stone-600">
           {request.canAllowForChat && (
@@ -37,7 +40,9 @@ export function Approvals({ request }: { request: Approval }) {
               folder or group lead. Disable the server in Market to revoke access.{" "}
             </>
           )}
-          Unanswered requests are denied after five minutes.
+          {request.waits
+            ? "This is a scheduled run. Nothing happens until you answer."
+            : "Unanswered requests are denied after five minutes."}
         </p>
         {error && <p role="alert">{error}</p>}
         <div className="mt-2 flex flex-wrap justify-end gap-2">

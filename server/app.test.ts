@@ -1365,3 +1365,69 @@ it("confirms bot changes to a schedule and keeps the gap across replacements", a
   runDue(at(9, 9));
   expect(run).toHaveBeenCalledTimes(1);
 });
+
+it("holds every action of a scheduled run, and of bots it messages, until the user answers", async () => {
+  const { app, db, run, create, post, request, runDue } = start();
+  const bot = await create();
+  const scout = await create("Scout");
+  const pending = async () =>
+    ((await (await app.request("/api/snapshot")).json()) as Snapshot).approvals;
+  const hold = (url: string, title: string) =>
+    app.request(url + "/approve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, input: { to: "sam" } }),
+    });
+  const untilStopped = (signal: AbortSignal) =>
+    new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+  run.mockImplementation((_, __, signal) => untilStopped(signal));
+
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  cleanup.push(() => vi.useRealTimers());
+  db.setSchedule(bot.id, { message: "Check email", everyHours: 5, nextRun: 1 });
+  runDue(1);
+  const scheduled = run.mock.calls[0][0];
+  expect(scheduled.scheduled).toBe(true);
+  const sent = hold(scheduled.mcpUrl, "send on mail");
+  await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
+
+  // A request that expires is shown ahead of one that waits.
+  await post(`/${scout.id}/messages`, { prompt: "hi" });
+  const chat = run.mock.calls[1][0];
+  expect(chat.scheduled).toBe(false);
+  expect((await hold(chat.mcpUrl, "send on mail")).status).toBe(404);
+  const expiring = chat.approve!("Shell", {});
+  expect((await pending()).map((a) => a.title)).toEqual(["Shell", "send on mail"]);
+  vi.advanceTimersByTime(7 * 24 * 3_600_000);
+  expect(await expiring).toBe(false);
+  const [email] = await pending();
+  expect(email).toMatchObject({ waits: true, canAllowForChat: false, input: { to: "sam" } });
+  await request("approvals/" + email.id, { allow: true });
+  expect((await sent).status).toBe(204);
+
+  await post(`/${scout.id}/stop`);
+  const asked = callTool(app, scheduled.mcpUrl, { bot: "Scout", message: "Reply to Sam" });
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(3));
+  expect(run.mock.calls[2][0].scheduled).toBe(true);
+  const held = hold(run.mock.calls[2][0].mcpUrl, "send on mail");
+  await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
+  await post(`/${bot.id}/stop`);
+  expect((await held).status).toBe(403);
+  expect(await pending()).toEqual([]);
+  await asked;
+});
+
+it("refuses scheduled runs for agents that can act without asking", async () => {
+  const { db, add, create, post, runDue } = start();
+  const bot = await create();
+  const agent = await add<{ id: string }>("providers", { name: "Custom", command: ["custom"] });
+  db.setSchedule(bot.id, { message: "Check", everyHours: 5, nextRun: 1 });
+  expect((await post(`/${bot.id}/provider`, { provider: agent.id })).status).toBe(204);
+  runDue(1);
+  await vi.waitFor(() =>
+    expect(db.history(db.currentChat(bot.id)!.id)[0]).toMatchObject({
+      status: "error",
+      error: expect.stringContaining("Claude Code or Codex"),
+    }),
+  );
+});

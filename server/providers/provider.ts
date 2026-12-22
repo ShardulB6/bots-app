@@ -1,5 +1,6 @@
 import type { TurnServers } from "../../shared/market.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Part, ProviderInfo, ProviderStatus, Turn } from "../../shared/chat.ts";
 
@@ -12,6 +13,8 @@ export interface TurnRequest {
   /** For providers that must authorize entire servers before starting a turn. */
   approveMarket?: () => Promise<string[]>;
   prompt: string;
+  /** Nobody may be watching, so every action must be approved, whatever was allowed before. */
+  scheduled?: boolean;
   sessionId: string | null;
   history?: () => Turn[];
   approve?: (title: string, input: unknown) => Promise<boolean>;
@@ -24,6 +27,13 @@ export interface Provider extends ProviderInfo {
   /** Resolves on completion and rejects on failure. Aborting stops just this turn. */
   run(request: TurnRequest, emit: (event: ProviderEvent) => void, signal: AbortSignal): Promise<void>;
 }
+
+/** Starts a stdio bridge to an HTTP MCP server. */
+export const httpBridge = (url: string, headers: Record<string, string>) => ({
+  command: process.execPath,
+  args: ["--experimental-strip-types", resolve("server/mcpStdio.ts"), url],
+  env: { BOTS_MCP_HEADERS: JSON.stringify(headers) },
+});
 
 // Metadata only. Never echo authentication output or the command line to the UI.
 export function probe(command: string, args: string[], input = "") {

@@ -1,4 +1,6 @@
+import { resolve } from "node:path";
 import {
+  httpBridge,
   SessionUnavailable,
   probe,
   runJsonLines,
@@ -70,6 +72,22 @@ export function codexStream(emit: (event: ProviderEvent) => void) {
   };
 }
 
+// Ways to act that exec cannot ask about and the sandbox does not cover.
+const UNATTENDED_OFF = [
+  "apps",
+  "plugins",
+  "remote_plugin",
+  "hooks",
+  "browser_use",
+  "browser_use_external",
+  "browser_use_full_cdp_access",
+  "in_app_browser",
+  "computer_use",
+  "in_app_local_automation",
+  "skill_mcp_dependency_install",
+];
+const WEEK = 7 * 24 * 60 * 60;
+
 // Each -c override is a TOML inline table, scoped to this exec process.
 function table(values: Record<string, string>) {
   return (
@@ -105,8 +123,15 @@ export const codex: Provider = {
       models: catalog.filter((m) => m.visibility === "list").map((m) => m.slug),
     };
   },
-  async run({ cwd, prompt, model, sessionId, systemPrompt, mcpUrl, mcpServers, approveMarket }, emit, signal) {
-    const args = ["exec", "--sandbox", "workspace-write"];
+  async run(turn, emit, signal) {
+    const { cwd, prompt, model, sessionId, systemPrompt } = turn;
+    const { mcpUrl, mcpServers, approveMarket, scheduled } = turn;
+    const args = ["exec", "--sandbox", scheduled ? "read-only" : "workspace-write"];
+    if (scheduled) {
+      args.push("--ignore-user-config", "--ignore-rules");
+      args.push("-c", 'approval_policy="never"', "-c", 'web_search="disabled"');
+      for (const feature of UNATTENDED_OFF) args.push("--disable", feature);
+    }
     if (sessionId) args.push("resume");
     args.push(
       "--json",
@@ -116,14 +141,41 @@ export const codex: Provider = {
       "-c",
       `mcp_servers.bots.url=${JSON.stringify(mcpUrl)}`,
       "-c",
-      "mcp_servers.bots.tool_timeout_sec=3600",
+      `mcp_servers.bots.tool_timeout_sec=${scheduled ? WEEK : 3600}`,
       "-c",
       'mcp_servers.bots.default_tools_approval_mode="approve"',
     );
     // exec cannot ask mid-turn. Only enable servers approved for this invocation.
     const market = Object.entries(mcpServers ?? {});
-    const allowed = market.length ? await approveMarket?.() : [];
+    if (scheduled) {
+      // Codex's script wrapper gives up on a call after 30 seconds and has the model poll.
+      // Called directly, a tool costs nothing while it waits for the user.
+      const direct = ["bots", ...market.map(([name]) => name)].map((name) => `mcp__${name}`);
+      args.push("-c", `features.code_mode.direct_only_tool_namespaces=${JSON.stringify(direct)}`);
+    }
+    const allowed = market.length && !scheduled ? await approveMarket?.() : [];
     for (const [name, t] of market) {
+      if (scheduled) {
+        const { command, args: rest, env } = t.type === "http" ? httpBridge(t.url, t.headers) : t;
+        const gate = [
+          "--experimental-strip-types",
+          resolve("server/mcpGate.ts"),
+          mcpUrl + "/approve",
+          name,
+        ];
+        const fields = [
+          `command=${JSON.stringify(process.execPath)}`,
+          `args=${JSON.stringify(gate)}`,
+          `env=${table({ BOTS_GATE: JSON.stringify({ command, args: rest, env }) })}`,
+          `tool_timeout_sec=${WEEK}`,
+          // Fail the run visibly rather than start it without its tools.
+          "required=true",
+          "startup_timeout_sec=60",
+          'default_tools_approval_mode="approve"',
+        ];
+        args.push("-c", `mcp_servers.${name}={${fields.join(",")}}`);
+        continue;
+      }
       if (!allowed?.includes(name)) {
         args.push("-c", `mcp_servers.${name}={enabled=false,url="http://127.0.0.1"}`);
         continue;

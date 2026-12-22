@@ -132,7 +132,7 @@ export const claude: Provider = {
         .filter((id: string) => id !== "default") ?? [];
     return { state: "ready", detail: "Signed in", models };
   },
-  async run({ prompt, systemPrompt, mcpUrl, mcpServers, cwd, sessionId, model, approve }, emit, signal) {
+  async run({ prompt, systemPrompt, mcpUrl, mcpServers, cwd, sessionId, model, approve, scheduled }, emit, signal) {
     const args = [
       "-p",
       "--verbose",
@@ -140,7 +140,7 @@ export const claude: Provider = {
       "stream-json",
       "--include-partial-messages",
       "--permission-mode",
-      "acceptEdits",
+      scheduled ? "manual" : "acceptEdits",
       "--input-format",
       "stream-json",
       "--permission-prompt-tool",
@@ -157,6 +157,12 @@ export const claude: Provider = {
       "mcp__bots__bot_message",
       "mcp__bots__bot_schedule",
     ];
+    // Saved "always allow" rules and hooks could act without asking, and so can some
+    // commands and web pages by default.
+    if (scheduled) {
+      const ask = ["Bash", "WebFetch", "WebSearch", "ReadMcpResourceTool"];
+      args.push("--setting-sources=", "--settings", JSON.stringify({ permissions: { ask } }));
+    }
     if (model) args.push("--model", model);
     if (sessionId) args.push("--resume", sessionId);
 

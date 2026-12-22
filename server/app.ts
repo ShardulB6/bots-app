@@ -57,11 +57,21 @@ export function createApp(
     }
   }
   const providers = () => [...builtins, ...db.agents().map(acp)];
+  // Custom agents decide for themselves which actions need permission.
+  const actsWithoutAsking = (speaker: Bot) => db.agents().some((a) => a.id === speaker.provider);
+  const NEEDS_ASKING =
+    "Scheduled runs need Claude Code or Codex, because other agents can act without asking first.";
   const updates = new EventEmitter();
   let version = 0;
   const running = new Map<
     string,
-    { controller: AbortController; token: string; bot: ChatBot; speaker: Bot }
+    {
+      controller: AbortController;
+      token: string;
+      bot: ChatBot;
+      speaker: Bot;
+      scheduled: boolean;
+    }
   >();
   const approvals = new Map<
     string,
@@ -69,7 +79,10 @@ export function createApp(
   >();
   const activity = () => ({
     running: [...running.keys()],
-    approvals: [...approvals.values()].map((a) => a.request),
+    // The page shows the first one, so a waiting schedule must not hide requests that expire.
+    approvals: [...approvals.values()]
+      .map((a) => a.request)
+      .sort((a, b) => Number(!!a.waits) - Number(!!b.waits)),
   });
   function approval(
     bot: ChatBot,
@@ -83,7 +96,8 @@ export function createApp(
     return new Promise<boolean>((resolve) => {
       const id = crypto.randomUUID();
       const decline = () => finish(false);
-      const timer = setTimeout(decline, 5 * 60_000);
+      const waits = running.get(bot.id)?.scheduled;
+      const timer = waits ? undefined : setTimeout(decline, 5 * 60_000);
       function finish(allow: boolean) {
         clearTimeout(timer);
         signal.removeEventListener("abort", decline);
@@ -100,6 +114,7 @@ export function createApp(
           title,
           input,
           canAllowForChat: !!remember,
+          waits,
           wording,
         },
         finish,
@@ -496,6 +511,15 @@ export function createApp(
     }
   });
 
+  // Holds a scheduled run's tool call until the user answers. See mcpGate.ts.
+  app.post("/api/mcp/:token/approve", async (c) => {
+    const body = await c.req.json<{ title: string; input: unknown }>().catch(() => null);
+    const active = [...running.values()].find((turn) => turn.token === c.req.param("token"));
+    if (!active?.scheduled || typeof body?.title !== "string") return c.notFound();
+    const signal = AbortSignal.any([active.controller.signal, c.req.raw.signal]);
+    return c.body(null, (await approval(active.bot, signal, body.title, body.input)) ? 204 : 403);
+  });
+
   app.get("/api/mcp/:token", (c) => c.body(null, 405, { Allow: "POST" }));
   app.post("/api/mcp/:token", async (c) => {
     const message = await c.req.json<McpRequest>().catch(() => null);
@@ -519,7 +543,7 @@ export function createApp(
           throw new Error("You cannot message yourself.");
         const signal = AbortSignal.any([active.controller.signal, callSignal]);
         signal.throwIfAborted();
-        const started = startReply(bots, target, prompt, bot.name, signal);
+        const started = startReply(bots, target, prompt, bot.name, signal, active.scheduled);
         if ("error" in started) throw new Error(started.error);
         const turn = await started.done;
         if (turn.status === "stopped") throw new Error(`${target.name} was stopped.`);
@@ -552,6 +576,7 @@ export function createApp(
           }
         } else if (Object.keys(values).length) {
           const wanted = parseSchedule(values);
+          if (actsWithoutAsking(speaker)) throw new Error(NEEDS_ASKING);
           await confirm(
             current ? `${describe(wanted)}\n\nReplaces: ${describe(current)}` : describe(wanted),
             `${bot.name} wants to ${current ? "replace its" : "create a"} recurring schedule`,
@@ -633,7 +658,7 @@ export function createApp(
       // Advance first, so a failing run waits its turn instead of retrying.
       db.scheduleRan(bot.id, now, nextRun(schedule, now, now));
       workspaceChanged();
-      startReply(bots, bot, schedule.message, "Schedule");
+      startReply(bots, bot, schedule.message, "Schedule", undefined, true);
     }
   }
   const timer = setInterval(() => runDue(), 30_000);
@@ -645,12 +670,13 @@ export function createApp(
     prompt: string,
     sender?: string,
     parent?: AbortSignal,
+    scheduled = false,
   ) {
     // A waiting caller is still running, so cycles fail here instead of deadlocking.
     if (running.has(bot.id)) return { error: `${bot.name} is already replying.` };
     const resolved = resolveSpeakingBot(bots, bot.id);
     if (!resolved) return { error: "This group has no available lead." };
-    return { done: reply(bot, resolved.speaker, botPrompt(bots, bot.id), prompt, sender, parent) };
+    return { done: reply(bot, resolved.speaker, botPrompt(bots, bot.id), prompt, sender, parent, scheduled) };
   }
 
   async function reply(
@@ -660,6 +686,7 @@ export function createApp(
     prompt: string,
     sender?: string,
     parent?: AbortSignal,
+    scheduled = false,
   ) {
     const chat = db.currentChat(bot.id) ?? db.newChat(bot.id);
     const turn = db.start(chat.id, prompt, sender);
@@ -667,7 +694,7 @@ export function createApp(
     const stop = () => controller.abort();
     parent?.addEventListener("abort", stop, { once: true });
     const token = crypto.randomUUID();
-    running.set(bot.id, { controller, token, bot, speaker });
+    running.set(bot.id, { controller, token, bot, speaker, scheduled });
     updates.emit("activity");
     publish(bot.id, { turn });
     // Persist and stream just the new parts. The final save compacts them once.
@@ -688,6 +715,7 @@ export function createApp(
       const notes = botNotes(notesDir, speaker.id).read();
       const provider = providers().find((p) => p.id === speaker.provider);
       if (!provider) throw new Error("Choose an available provider for this bot.");
+      if (scheduled && actsWithoutAsking(speaker)) throw new Error(NEEDS_ASKING);
       const servers = db.servers();
       const mcpServers = serversFor(servers, bot.id, speaker.id);
       await provider.run(
@@ -695,6 +723,7 @@ export function createApp(
           cwd: bot.cwd,
           approve: (title, input) => approval(bot, controller.signal, title, input),
           model: speaker.model,
+          scheduled,
           systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
           mcpServers,
           approveMarket: async () => {
