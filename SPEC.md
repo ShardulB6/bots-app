@@ -25,6 +25,11 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
 - **Notes** — each bot has one Markdown notes file it can read and rewrite
   between chats (max 8,000 characters). I can edit it too.
 
+- **Schedule** — ask a bot to do something regularly ("check my email every
+  5 hours", "every day at 9:00") and, once I confirm, the app sends it that
+  message in its chat. One per bot, at least 5 hours apart: no 24/7 checkers.
+  Runs only while the app is open; missed runs collapse into one.
+
 ## Screens
 
 1. **Sidebar** — projects → folders → bots and group chats. Search filters by
@@ -53,11 +58,12 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
 - The app never holds API keys. Each CLI uses its own login.
 - A bot's role and notes go into the provider's system prompt or first message.
 - Group chats can mix providers: each member runs on its own CLI.
-- The app gives every bot two tools over a small built-in MCP server (passed to
+- The app gives every bot three tools over a small built-in MCP server (passed to
   every CLI that supports MCP):
   - `bot_notes` — read or replace this bot's notes.
   - `bot_message` — send a message to another bot or group chat by name and get
     its reply.
+  - `bot_schedule` — read, set, or cancel this chat's schedule.
 - Stopping a turn kills that one child process (the PID we spawned).
 
 ## Out of scope (for now)

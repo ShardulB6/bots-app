@@ -61,6 +61,7 @@ it("resumes the saved session and sends the message on stdin", async () => {
       "--allowedTools",
       "mcp__bots__bot_notes",
       "mcp__bots__bot_message",
+      "mcp__bots__bot_schedule",
       "--model",
       "test",
       "--resume",

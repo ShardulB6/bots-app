@@ -21,6 +21,7 @@ import { botMcp, type McpRequest } from "./botMcp.ts";
 import { botPrompt } from "./botPrompt.ts";
 import type { openDb } from "./db.ts";
 import { botNotes, InvalidNotes } from "./notes.ts";
+import { nextRun, parseSchedule } from "./schedules.ts";
 import { acp } from "./providers/acp.ts";
 import { SessionUnavailable, type Provider } from "./providers/provider.ts";
 
@@ -99,6 +100,7 @@ export function createApp(
   let closing = false;
   function close() {
     closing = true;
+    clearInterval(timer);
     for (const { controller } of running.values()) controller.abort();
     if (!running.size) db.close();
   }
@@ -117,9 +119,11 @@ export function createApp(
       /^\/api\/(projects|folders|providers)(\/|$)/.test(url.pathname) ||
       /^\/api\/bots(\/[^/]+\/(settings|remove|location|provider|avatar))?$/.test(url.pathname);
     if (c.req.method === "POST" && c.res.ok && workspaceWrite) {
-      updates.emit("live", { version: ++version, workspaceChanged: true });
+      workspaceChanged();
     }
   });
+
+  const workspaceChanged = () => updates.emit("live", { version: ++version, workspaceChanged: true });
 
   app.get("/api/bots", (c) =>
     c.json({
@@ -512,6 +516,26 @@ export function createApp(
         const text = turn.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
         return { bot: target.name, reply: text };
       },
+      async (args, callSignal) => {
+        const { cancel, ...values } = args;
+        if (cancel !== undefined && (cancel !== true || Object.keys(values).length))
+          throw new Error("Pass cancel: true on its own.");
+        if (cancel) {
+          db.cancelSchedule(bot.id);
+          workspaceChanged();
+        } else if (Object.keys(values).length) {
+          const wanted = parseSchedule(values);
+          // Text a bot reads, such as an email, must not be able to start unattended runs.
+          const signal = AbortSignal.any([active.controller.signal, callSignal]);
+          if (!(await approval(bot, signal, "a recurring schedule", wanted)))
+            throw new Error("The user did not confirm this schedule.");
+          const next = nextRun(wanted, Date.now(), db.lastScheduledRun(bot.id));
+          db.setSchedule(bot.id, { ...wanted, nextRun: next });
+          workspaceChanged();
+        }
+        const saved = db.schedule(bot.id);
+        return { schedule: saved ? { ...saved, nextRun: new Date(saved.nextRun).toString() } : null };
+      },
     );
   });
 
@@ -555,6 +579,27 @@ export function createApp(
     running.get(c.req.param("id"))?.controller.abort();
     return c.body(null, 204);
   });
+
+  app.post("/api/bots/:id/schedule/cancel", (c) => {
+    db.cancelSchedule(c.req.param("id"));
+    workspaceChanged();
+    return c.body(null, 204);
+  });
+
+  // Runs missed while the app was closed or the bot was busy collapse into one.
+  function runDue(now = Date.now()) {
+    const bots = db.bots();
+    for (const bot of bots) {
+      const { schedule } = bot;
+      if (!schedule || schedule.nextRun > now || running.has(bot.id)) continue;
+      // Advance first, so a failing run waits its turn instead of retrying.
+      db.scheduleRan(bot.id, now, nextRun(schedule, now, now));
+      workspaceChanged();
+      startReply(bots, bot, schedule.message, "Schedule");
+    }
+  }
+  const timer = setInterval(() => runDue(), 30_000);
+  timer.unref();
 
   function startReply(
     bots: ChatBot[],
@@ -683,5 +728,5 @@ export function createApp(
     return c.body(null, 202);
   });
 
-  return { app, close };
+  return { app, close, runDue };
 }

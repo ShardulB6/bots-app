@@ -15,8 +15,9 @@ import {
   type Snapshot,
 } from "../shared/chat.ts";
 import { createApp } from "./app.ts";
-import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL } from "./botPrompt.ts";
+import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL, BOT_SCHEDULE_TOOL } from "./botPrompt.ts";
 import { openDb } from "./db.ts";
+import { nextRun } from "./schedules.ts";
 import { fake } from "./providers/fake.ts";
 import { SessionUnavailable } from "./providers/provider.ts";
 
@@ -38,7 +39,7 @@ function start(filename = ":memory:") {
   const dataDir = filename === ":memory:" ? tempDirectory() : dirname(filename);
   const notesDir = join(dataDir, "notes");
   const workspacesDir = join(dataDir, "workspaces");
-  const { app, close } = createApp(
+  const { app, close, runDue } = createApp(
     db,
     [
       { ...fake, run },
@@ -86,7 +87,7 @@ function start(filename = ":memory:") {
       }
     };
   }
-  return { app, db, run, other, create, post, request, add, subscribe, close, notesDir, workspacesDir };
+  return { app, db, run, other, create, post, request, add, subscribe, close, runDue, notesDir, workspacesDir };
 }
 
 it("streams text and tool calls, then restores history and resumes after a restart", async () => {
@@ -431,7 +432,7 @@ it("exposes the bot tools to the active turn and refreshes notes on resume", asy
   });
   expect((await rpc("notifications/initialized", {}, null)).status).toBe(202);
   expect(await (await rpc("tools/list")).json()).toMatchObject({
-    result: { tools: [BOT_NOTES_TOOL, BOT_MESSAGE_TOOL] },
+    result: { tools: [BOT_NOTES_TOOL, BOT_MESSAGE_TOOL, BOT_SCHEDULE_TOOL] },
   });
   const response = (notes: string) => ({
     result: { content: [{ type: "text", text: JSON.stringify({ bot: bot.name, notes }) }] },
@@ -1204,4 +1205,82 @@ it("allows renaming and repairing an existing cross-project group", async () => 
   expect((await change([a.id, b.id])).status).toBe(200);
   expect((await change([b.id, a.id])).status).toBe(400);
   expect((await change([a.id])).status).toBe(200);
+});
+
+it("confirms, runs, persists and cancels a schedule without allowing 24/7 checking", async () => {
+  const HOUR = 3_600_000;
+  const filename = join(tempDirectory(), "bots.sqlite");
+  const { app, db, run, create, post, request, runDue, close } = start(filename);
+  const bot = await create();
+  let release = () => {};
+  run.mockImplementation(() => new Promise<void>((resolve) => (release = resolve)));
+  await post(`/${bot.id}/messages`, { prompt: "Check my email every 5 hours" });
+  const { mcpUrl } = run.mock.calls[0][0];
+  const call = (args: object) => callTool(app, mcpUrl, args, "bot_schedule");
+  const pending = async () =>
+    ((await (await app.request("/api/snapshot")).json()) as Snapshot).approvals;
+
+  for (const args of [
+    { message: "Check", everyHours: 4 },
+    { message: "Check", everyHours: 0 },
+    { message: "Check", everyHours: 5.5 },
+    { message: "Check", dailyAt: "25:00" },
+    { message: "Check", everyHours: 5, dailyAt: "09:00" },
+    { message: "Check" },
+    { everyHours: 5 },
+    { cancel: true, message: "Check", everyHours: 5 },
+  ])
+    expect((await call(args)).result.isError).toBe(true);
+  expect(await pending()).toEqual([]);
+
+  const answer = async (args: object, allow: boolean) => {
+    const result = call(args);
+    await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
+    await request("approvals/" + (await pending())[0].id, { allow });
+    return (await result).result;
+  };
+  expect((await answer({ message: "Check", everyHours: 5 }, false)).isError).toBe(true);
+  expect(db.schedule(bot.id)).toBeUndefined();
+  expect((await answer({ message: "Check email", everyHours: 5 }, true)).isError).toBeFalsy();
+  const first = db.schedule(bot.id)!.nextRun;
+  expect(first).toBeGreaterThan(Date.now() + 5 * HOUR - 10_000);
+
+  // A busy bot keeps its run, and several missed runs become one.
+  runDue(first + 24 * HOUR);
+  expect(run).toHaveBeenCalledTimes(1);
+  release();
+  await vi.waitFor(async () => expect(db.history(db.currentChat(bot.id)!.id)[0].status).toBe("done"));
+  runDue(first - 1);
+  expect(run).toHaveBeenCalledTimes(1);
+  const ran = first + 24 * HOUR;
+  runDue(ran);
+  runDue(ran);
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+  expect(db.history(db.currentChat(bot.id)!.id)[1]).toMatchObject({
+    prompt: "Check email",
+    sender: "Schedule",
+  });
+  expect(db.schedule(bot.id)!.nextRun).toBe(ran + 5 * HOUR);
+  release();
+  await vi.waitFor(async () => expect(db.history(db.currentChat(bot.id)!.id)[1].status).toBe("done"));
+  runDue(ran + 5 * HOUR - 1);
+  expect(run).toHaveBeenCalledTimes(2);
+  close();
+
+  const second = start(filename);
+  expect(second.db.schedule(bot.id)?.message).toBe("Check email");
+  await second.post(`/${bot.id}/schedule/cancel`);
+  expect(second.db.schedule(bot.id)).toBeUndefined();
+  expect(second.db.lastScheduledRun(bot.id)).toBe(ran);
+  second.runDue(ran + 100 * HOUR);
+  expect(second.run).not.toHaveBeenCalled();
+});
+
+it("keeps daily schedules on local time and five hours after the last run", () => {
+  const at = (day: number, hour: number) => new Date(2026, 5, day, hour).getTime();
+  const daily = { message: "Check", dailyAt: "09:00" };
+  expect(nextRun(daily, at(1, 8), null)).toBe(at(1, 9));
+  expect(nextRun(daily, at(1, 9), null)).toBe(at(2, 9));
+  // Replacing or recreating a schedule cannot squeeze in an early run.
+  expect(nextRun(daily, at(1, 8), at(1, 7))).toBe(at(2, 9));
 });

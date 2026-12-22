@@ -2,7 +2,7 @@ import type { MarketServer } from "../shared/market.ts";
 import Database from "better-sqlite3";
 import type { BotFolder } from "../shared/bots.ts";
 import { appendPart, type Part, type ArchiveEntry } from "../shared/chat.ts";
-import type { botRemoval, ChatBot, Project, Turn } from "../shared/chat.ts";
+import type { botRemoval, ChatBot, Project, Schedule, Turn } from "../shared/chat.ts";
 
 export function openDb(filename: string) {
   const db = new Database(filename);
@@ -41,6 +41,11 @@ export function openDb(filename: string) {
     );
     CREATE TABLE IF NOT EXISTS turnChunks (
       id INTEGER PRIMARY KEY, turnId INTEGER NOT NULL REFERENCES turns(id), parts TEXT NOT NULL
+    );
+    -- A cancelled schedule keeps its row (nextRun NULL) so lastRun still limits a new one.
+    CREATE TABLE IF NOT EXISTS schedules (
+      botId TEXT PRIMARY KEY REFERENCES bots(id), message TEXT NOT NULL,
+      everyHours INTEGER, dailyAt TEXT, nextRun INTEGER, lastRun INTEGER
     );
     CREATE INDEX IF NOT EXISTS chatsByBot ON chats(botId);
     CREATE INDEX IF NOT EXISTS turnsByChat ON turns(chatId);
@@ -111,8 +116,45 @@ export function openDb(filename: string) {
     );
   });
 
+  function schedule(botId: string): Schedule | undefined {
+    const row = db
+      .prepare<
+        [string],
+        { message: string; everyHours: number | null; dailyAt: string | null; nextRun: number }
+      >("SELECT message, everyHours, dailyAt, nextRun FROM schedules WHERE botId = ? AND nextRun IS NOT NULL")
+      .get(botId);
+    return (
+      row && { ...row, everyHours: row.everyHours ?? undefined, dailyAt: row.dailyAt ?? undefined }
+    );
+  }
+
   return {
     close: () => db.close(),
+    schedule,
+    lastScheduledRun(botId: string) {
+      return (
+        db
+          .prepare<[string], { lastRun: number | null }>("SELECT lastRun FROM schedules WHERE botId = ?")
+          .get(botId)?.lastRun ?? null
+      );
+    },
+    setSchedule(botId: string, { message, everyHours, dailyAt, nextRun }: Schedule) {
+      db.prepare(
+        `INSERT INTO schedules (botId, message, everyHours, dailyAt, nextRun) VALUES (?,?,?,?,?)
+        ON CONFLICT(botId) DO UPDATE SET message = excluded.message, everyHours = excluded.everyHours,
+        dailyAt = excluded.dailyAt, nextRun = excluded.nextRun`,
+      ).run(botId, message, everyHours ?? null, dailyAt ?? null, nextRun);
+    },
+    cancelSchedule(botId: string) {
+      db.prepare("UPDATE schedules SET nextRun = NULL WHERE botId = ?").run(botId);
+    },
+    scheduleRan(botId: string, lastRun: number, nextRun: number) {
+      db.prepare("UPDATE schedules SET lastRun = ?, nextRun = ? WHERE botId = ?").run(
+        lastRun,
+        nextRun,
+        botId,
+      );
+    },
     servers,
     saveServer,
     approvedServers(chatId: number) {
@@ -195,6 +237,7 @@ export function openDb(filename: string) {
           members: bot.members ? JSON.parse(bot.members) : undefined,
           projectId: bot.projectId ?? undefined,
           folderId: bot.folderId ?? undefined,
+          schedule: schedule(bot.id),
         })),
     createBot: db.transaction((bot: ChatBot) => {
       db.prepare(

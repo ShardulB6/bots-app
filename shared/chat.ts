@@ -25,8 +25,21 @@ export interface Workspace {
   providers: ProviderInfo[];
 }
 
+/** The shortest gap between scheduled runs. Shorter ones would amount to 24/7 checking. */
+export const MIN_SCHEDULE_HOURS = 5;
+
+/** A message the app sends to a bot's chat on a timer. Has either everyHours or dailyAt. */
+export interface Schedule {
+  message: string;
+  everyHours?: number;
+  /** Local time, HH:MM. */
+  dailyAt?: string;
+  nextRun: number;
+}
+
 export interface ChatBot extends Bot {
   cwd: string;
+  schedule?: Schedule;
 }
 
 export function groupCandidates(bots: ChatBot[], folders: BotFolder[], projectId: string | null) {

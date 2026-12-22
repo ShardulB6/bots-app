@@ -155,6 +155,7 @@ export const claude: Provider = {
       "--allowedTools",
       "mcp__bots__bot_notes",
       "mcp__bots__bot_message",
+      "mcp__bots__bot_schedule",
     ];
     if (model) args.push("--model", model);
     if (sessionId) args.push("--resume", sessionId);

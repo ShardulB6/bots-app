@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import {
   groupMembers,
   type ChatBot,
+  type Schedule,
   type ArchiveEntry,
   type Turn,
   type Workspace,
@@ -212,6 +213,33 @@ function ProvidersButton({ open }: { open: () => void }) {
   );
 }
 
+function ScheduleBar({ schedule, cancel }: { schedule: Schedule; cancel: () => void }) {
+  const next = new Date(schedule.nextRun).toLocaleString([], {
+    weekday: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return (
+    <section
+      aria-label="Schedule"
+      className="flex items-center gap-3 border-b border-stone-200 bg-stone-50 px-5 py-2 text-sm"
+    >
+      <p className="min-w-0 flex-1 truncate" title={schedule.message}>
+        <strong>
+          {schedule.dailyAt ? `Daily at ${schedule.dailyAt}` : `Every ${schedule.everyHours} hours`}
+        </strong>
+        <span className="text-stone-500">
+          {" "}
+          · next {next} · {schedule.message}
+        </span>
+      </p>
+      <button className="button" onClick={cancel}>
+        Cancel schedule
+      </button>
+    </section>
+  );
+}
+
 function Chat({
   bot,
   members,
@@ -243,7 +271,7 @@ function Chat({
     .map((member, index) => (index === 0 ? `${member.name} (lead)` : member.name))
     .join(", ");
   const path = "bots/" + bot.id;
-  async function action(route: "messages" | "stop" | "new") {
+  async function action(route: "messages" | "stop" | "new" | "schedule/cancel") {
     if (busy) return;
     setBusy(true);
     setError("");
@@ -325,6 +353,9 @@ function Chat({
           <span className="hidden sm:inline">New chat</span>
         </button>
       </header>
+      {bot.schedule && (
+        <ScheduleBar schedule={bot.schedule} cancel={() => action("schedule/cancel")} />
+      )}
       {turns.length ? (
         <Messages bot={speaker} turns={turns} />
       ) : (
