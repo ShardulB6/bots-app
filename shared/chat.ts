@@ -89,6 +89,8 @@ export interface Approval {
   title: string;
   input: unknown;
   canAllowForChat?: boolean;
+  /** From a scheduled run. Stays open until answered. */
+  waits?: boolean;
   /** Wording for requests that are not a one-time tool permission. */
   wording?: { heading: string; confirm: string };
 }

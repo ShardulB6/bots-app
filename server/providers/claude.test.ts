@@ -167,3 +167,24 @@ it("directs Claude questions to chat without treating a permission click as an a
     message: expect.stringContaining("chat"),
   });
 });
+
+it("asks before every action in a scheduled run, whatever the user's settings allow", async () => {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+  });
+  spawn.mockReturnValueOnce(child);
+  const run = claude.run(
+    { cwd: "/project", model: "", sessionId: null, systemPrompt: "", mcpUrl: "http://x", prompt: "hi", scheduled: true },
+    () => {},
+    new AbortController().signal,
+  );
+  const args: string[] = spawn.mock.lastCall![1];
+  expect(args[args.indexOf("--permission-mode") + 1]).toBe("manual");
+  expect(args).toContain("--setting-sources=");
+  expect(JSON.parse(args[args.indexOf("--settings") + 1]).permissions.ask).toContain("Bash");
+  child.stdout.write('{"type":"result","subtype":"success","result":"ok"}\n');
+  child.emit("close", 0);
+  await run;
+});

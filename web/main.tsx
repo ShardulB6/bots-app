@@ -252,7 +252,7 @@ function ScheduleCard({
             {schedule.message}
           </p>
           <p className="mt-2 text-xs leading-5 text-stone-500">
-            If a run asks for permission, it is denied after five minutes without an answer.
+            Each run waits for you to approve every action, such as sending an email.
           </p>
         </div>
       </div>
