@@ -32,7 +32,7 @@ export const BOT_MESSAGE_TOOL = {
 export const BOT_SCHEDULE_TOOL = {
   name: "bot_schedule",
   description:
-    `This chat's one recurring schedule, which outlives this session. Use it when the user asks for something regularly. Pass \`message\` with \`everyHours\` or \`dailyAt\` to set or replace it; the user confirms, then the app sends you \`message\` here on each run. Pass \`cancel\` to stop it, or nothing to read it. Runs must be at least ${MIN_SCHEDULE_HOURS} hours apart; if the user wants more frequent checks, say so instead of working around it.`,
+    `This chat's one recurring schedule, which outlives this session. Use it when the user asks for something regularly. Pass \`message\` with \`everyHours\` or \`dailyAt\` to set or replace it; the app then sends you \`message\` here on each run. Pass \`cancel\` to stop it, or nothing to read it. The user confirms every change. Runs must be at least ${MIN_SCHEDULE_HOURS} hours apart; if the user wants more frequent checks, say so instead of working around it.`,
   inputSchema: {
     type: "object",
     properties: {

@@ -9,8 +9,10 @@ import {
   appendPart,
   type Part,
   type Approval,
+  type Schedule,
   botRemoval,
   groupCandidates,
+  scheduleLabel,
   type ChatBot,
   type ChatEvent,
 } from "../shared/chat.ts";
@@ -75,6 +77,7 @@ export function createApp(
     title: string,
     input: unknown,
     remember?: () => void,
+    wording?: Approval["wording"],
   ) {
     if (signal.aborted) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
@@ -90,7 +93,15 @@ export function createApp(
       }
       signal.addEventListener("abort", decline, { once: true });
       approvals.set(id, {
-        request: { id, bot: bot.name, cwd: bot.cwd, title, input, canAllowForChat: !!remember },
+        request: {
+          id,
+          bot: bot.name,
+          cwd: bot.cwd,
+          title,
+          input,
+          canAllowForChat: !!remember,
+          wording,
+        },
         finish,
         remember,
       });
@@ -520,15 +531,32 @@ export function createApp(
         const { cancel, ...values } = args;
         if (cancel !== undefined && (cancel !== true || Object.keys(values).length))
           throw new Error("Pass cancel: true on its own.");
+        // Text a bot reads, such as an email, must not start, change or stop unattended runs.
+        const current = db.schedule(bot.id);
+        const describe = (s: Omit<Schedule, "nextRun">) => `${scheduleLabel(s)}\n\n${s.message}`;
+        async function confirm(input: string, heading: string, button: string) {
+          const signal = AbortSignal.any([active!.controller.signal, callSignal]);
+          const wording = { heading, confirm: button };
+          if (!(await approval(bot, signal, "a recurring schedule", input, undefined, wording)))
+            throw new Error("The user did not confirm this change.");
+        }
         if (cancel) {
-          db.cancelSchedule(bot.id);
-          workspaceChanged();
+          if (current) {
+            await confirm(
+              describe(current),
+              `${bot.name} wants to cancel its schedule`,
+              "Cancel schedule",
+            );
+            db.cancelSchedule(bot.id);
+            workspaceChanged();
+          }
         } else if (Object.keys(values).length) {
           const wanted = parseSchedule(values);
-          // Text a bot reads, such as an email, must not be able to start unattended runs.
-          const signal = AbortSignal.any([active.controller.signal, callSignal]);
-          if (!(await approval(bot, signal, "a recurring schedule", wanted)))
-            throw new Error("The user did not confirm this schedule.");
+          await confirm(
+            current ? `${describe(wanted)}\n\nReplaces: ${describe(current)}` : describe(wanted),
+            `${bot.name} wants to ${current ? "replace its" : "create a"} recurring schedule`,
+            current ? "Replace schedule" : "Create schedule",
+          );
           const next = nextRun(wanted, Date.now(), db.lastScheduledRun(bot.id));
           db.setSchedule(bot.id, { ...wanted, nextRun: next });
           workspaceChanged();
@@ -591,7 +619,17 @@ export function createApp(
     const bots = db.bots();
     for (const bot of bots) {
       const { schedule } = bot;
-      if (!schedule || schedule.nextRun > now || running.has(bot.id)) continue;
+      if (!schedule) continue;
+      if (schedule.nextRun > now) {
+        // Daily times follow the computer's current time zone.
+        const next = schedule.dailyAt && nextRun(schedule, now, db.lastScheduledRun(bot.id));
+        if (next && next !== schedule.nextRun) {
+          db.moveNextRun(bot.id, next);
+          workspaceChanged();
+        }
+        continue;
+      }
+      if (running.has(bot.id)) continue;
       // Advance first, so a failing run waits its turn instead of retrying.
       db.scheduleRan(bot.id, now, nextRun(schedule, now, now));
       workspaceChanged();

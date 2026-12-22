@@ -29,12 +29,12 @@ export function parseSchedule(args: Record<string, unknown>): Omit<Schedule, "ne
 
 /** Replacing a schedule never brings a run closer than the minimum gap to the last one. */
 export function nextRun(schedule: Omit<Schedule, "nextRun">, now: number, lastRun: number | null) {
-  if (schedule.everyHours) return now + schedule.everyHours * HOUR;
-  const earliest = Math.max(now, lastRun === null ? 0 : lastRun + MIN_SCHEDULE_HOURS * HOUR);
+  const allowed = lastRun === null ? 0 : lastRun + MIN_SCHEDULE_HOURS * HOUR;
+  if (schedule.everyHours) return Math.max(now + schedule.everyHours * HOUR, allowed);
   const [hour, minute] = schedule.dailyAt!.split(":").map(Number);
-  const next = new Date(earliest);
+  const next = new Date(Math.max(now, allowed));
   next.setHours(hour, minute, 0, 0);
-  if (next.getTime() <= earliest) {
+  if (next.getTime() <= now || next.getTime() < allowed) {
     next.setDate(next.getDate() + 1);
     next.setHours(hour, minute, 0, 0);
   }

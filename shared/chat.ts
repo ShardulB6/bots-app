@@ -37,6 +37,9 @@ export interface Schedule {
   nextRun: number;
 }
 
+export const scheduleLabel = ({ dailyAt, everyHours }: Omit<Schedule, "nextRun">) =>
+  dailyAt ? `Daily at ${dailyAt}` : `Every ${everyHours} hours`;
+
 export interface ChatBot extends Bot {
   cwd: string;
   schedule?: Schedule;
@@ -86,6 +89,8 @@ export interface Approval {
   title: string;
   input: unknown;
   canAllowForChat?: boolean;
+  /** Wording for requests that are not a one-time tool permission. */
+  wording?: { heading: string; confirm: string };
 }
 export interface Activity {
   running: string[];

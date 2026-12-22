@@ -21,11 +21,14 @@ export function Approvals({ request }: { request: Approval }) {
     >
       <div className="mx-auto max-w-3xl">
         <strong>
-          {request.bot} wants to use {request.title}
+          {request.wording?.heading ?? `${request.bot} wants to use ${request.title}`}
         </strong>
         <p className="my-1 text-xs text-stone-600">{request.cwd}</p>
-        <pre className="max-h-44 overflow-auto rounded-lg bg-white/80 p-2 text-xs whitespace-pre-wrap">
-          {JSON.stringify(request.input, null, 2)}
+        {/* A schedule is shown in full above its button, so nothing in it can go unseen. */}
+        <pre
+          className={`${request.wording ? "" : "max-h-44 overflow-auto"} rounded-lg bg-white/80 p-2 text-xs whitespace-pre-wrap`}
+        >
+          {request.wording ? String(request.input) : JSON.stringify(request.input, null, 2)}
         </pre>
         <p className="mt-2 text-xs text-stone-600">
           {request.canAllowForChat && (
@@ -42,7 +45,7 @@ export function Approvals({ request }: { request: Approval }) {
             Deny
           </button>
           <button className="button primary" disabled={saving} onClick={() => answer(true)}>
-            Allow once
+            {request.wording?.confirm ?? "Allow once"}
           </button>
           {request.canAllowForChat && (
             <button className="button" disabled={saving} onClick={() => answer(true, true)}>

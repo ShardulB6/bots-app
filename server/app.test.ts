@@ -1281,6 +1281,87 @@ it("keeps daily schedules on local time and five hours after the last run", () =
   const daily = { message: "Check", dailyAt: "09:00" };
   expect(nextRun(daily, at(1, 8), null)).toBe(at(1, 9));
   expect(nextRun(daily, at(1, 9), null)).toBe(at(2, 9));
-  // Replacing or recreating a schedule cannot squeeze in an early run.
+  // Replacing or recreating a schedule cannot squeeze in an early run, even if the clock moved back.
+  expect(nextRun({ message: "Check", everyHours: 5 }, at(1, 8), at(1, 9))).toBe(at(1, 14));
+  expect(nextRun(daily, at(1, 4), at(1, 4))).toBe(at(1, 9));
   expect(nextRun(daily, at(1, 8), at(1, 7))).toBe(at(2, 9));
+});
+
+it("confirms bot changes to a schedule and keeps the gap across replacements", async () => {
+  const at = (day: number, hour: number) => new Date(2026, 5, day, hour).getTime();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(at(1, 8));
+  cleanup.push(() => clock.mockRestore());
+  const { app, db, run, create, post, request, runDue } = start();
+  const bot = await create();
+  run.mockImplementation(
+    (_, __, signal) => new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve())),
+  );
+  await post(`/${bot.id}/messages`, { prompt: "Schedule" });
+  const { mcpUrl } = run.mock.calls[0][0];
+  const pending = async () =>
+    ((await (await app.request("/api/snapshot")).json()) as Snapshot).approvals;
+  const answer = async (args: object, allow: boolean) => {
+    const result = callTool(app, mcpUrl, args, "bot_schedule");
+    await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
+    const [approval] = await pending();
+    await request("approvals/" + approval.id, { allow });
+    return { approval, result: (await result).result };
+  };
+  const read = async () =>
+    JSON.parse((await callTool(app, mcpUrl, {}, "bot_schedule")).result.content[0].text).schedule;
+
+  // Nothing to cancel, so nothing to confirm.
+  expect((await callTool(app, mcpUrl, { cancel: true }, "bot_schedule")).result.isError).toBeFalsy();
+  const created = await answer({ message: "Check", everyHours: 6 }, true);
+  expect(created.approval).toMatchObject({
+    input: "Every 6 hours\n\nCheck",
+    wording: { confirm: "Create schedule" },
+  });
+  expect(await read()).toMatchObject({ message: "Check", everyHours: 6 });
+
+  // The last run was at 07:00, so 09:00 today is too soon.
+  db.scheduleRan(bot.id, at(1, 7), at(1, 13));
+  const replaced = await answer({ message: "Daily", dailyAt: "09:00" }, true);
+  expect(replaced.approval).toMatchObject({ wording: { confirm: "Replace schedule" } });
+  expect(replaced.approval.input).toContain("Replaces: Every 6 hours");
+  expect(db.schedule(bot.id)).toEqual({
+    message: "Daily",
+    dailyAt: "09:00",
+    everyHours: undefined,
+    nextRun: at(2, 9),
+  });
+
+  // A time computed in another time zone is corrected before it is due.
+  db.moveNextRun(bot.id, at(2, 6));
+  runDue(at(1, 20));
+  expect(db.schedule(bot.id)!.nextRun).toBe(at(2, 9));
+
+  expect((await answer({ cancel: true }, false)).result.isError).toBe(true);
+  expect(db.schedule(bot.id)).toBeDefined();
+  expect((await answer({ cancel: true }, true)).result.isError).toBeFalsy();
+  expect(await read()).toBeNull();
+  await answer({ message: "Again", dailyAt: "09:00" }, true);
+  expect(db.schedule(bot.id)!.nextRun).toBe(at(2, 9));
+
+  // Stopping the turn drops a pending confirmation, also over a streamed response.
+  const streamed = await app.request(mcpUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "bot_schedule", arguments: { cancel: true } },
+    }),
+  });
+  await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
+  await post(`/${bot.id}/stop`);
+  expect(await streamed.text()).toContain('"isError":true');
+  expect(await pending()).toEqual([]);
+  expect(db.schedule(bot.id)).toBeDefined();
+
+  // A deleted bot no longer runs.
+  await vi.waitFor(async () => expect((await post(`/${bot.id}/remove`)).status).toBe(200));
+  runDue(at(9, 9));
+  expect(run).toHaveBeenCalledTimes(1);
 });
