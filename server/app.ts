@@ -60,12 +60,21 @@ export function createApp(
     string,
     { controller: AbortController; token: string; bot: ChatBot; speaker: Bot }
   >();
-  const approvals = new Map<string, { request: Approval; finish: (allow: boolean) => void }>();
+  const approvals = new Map<
+    string,
+    { request: Approval; finish: (allow: boolean) => void; remember?: () => void }
+  >();
   const activity = () => ({
     running: [...running.keys()],
     approvals: [...approvals.values()].map((a) => a.request),
   });
-  function approval(bot: ChatBot, signal: AbortSignal, title: string, input: unknown) {
+  function approval(
+    bot: ChatBot,
+    signal: AbortSignal,
+    title: string,
+    input: unknown,
+    remember?: () => void,
+  ) {
     if (signal.aborted) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
       const id = crypto.randomUUID();
@@ -79,7 +88,11 @@ export function createApp(
         resolve(allow);
       }
       signal.addEventListener("abort", decline, { once: true });
-      approvals.set(id, { request: { id, bot: bot.name, cwd: bot.cwd, title, input }, finish });
+      approvals.set(id, {
+        request: { id, bot: bot.name, cwd: bot.cwd, title, input, canAllowForChat: !!remember },
+        finish,
+        remember,
+      });
       updates.emit("activity");
     });
   }
@@ -125,10 +138,16 @@ export function createApp(
     return c.json(db.history(id));
   });
   app.post("/api/approvals/:id", async (c) => {
-    const body = await c.req.json<{ allow: boolean }>().catch(() => null);
+    const body = await c.req.json<{ allow: boolean; forChat?: boolean }>().catch(() => null);
     const pending = approvals.get(c.req.param("id"));
     if (!pending) return c.json({ error: "This request has expired." }, 404);
-    if (typeof body?.allow !== "boolean") return c.json({ error: "Choose Allow or Deny." }, 400);
+    if (typeof body?.allow !== "boolean" || (body.forChat !== undefined && typeof body.forChat !== "boolean"))
+      return c.json({ error: "Choose Allow or Deny." }, 400);
+    if (body.forChat) {
+      if (!body.allow || !pending.remember)
+        return c.json({ error: "Cannot save this permission for the chat." }, 400);
+      pending.remember();
+    }
     pending.finish(body.allow);
     return c.body(null, 204);
   });
@@ -586,13 +605,29 @@ export function createApp(
       const notes = botNotes(notesDir, speaker.id).read();
       const provider = providers().find((p) => p.id === speaker.provider);
       if (!provider) throw new Error("Choose an available provider for this bot.");
+      const servers = db.servers();
+      const mcpServers = serversFor(servers, bot.id, speaker.id);
       await provider.run(
         {
           cwd: bot.cwd,
           approve: (title, input) => approval(bot, controller.signal, title, input),
           model: speaker.model,
           systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
-          mcpServers: serversFor(db.servers(), bot.id, speaker.id),
+          mcpServers,
+          approveMarket: async () => {
+            const saved = db.approvedServers(chat.id);
+            const names = Object.keys(mcpServers);
+            const requested = names.filter((name) => !saved.includes(name));
+            if (!requested.length) return names;
+            const allow = await approval(
+              bot,
+              controller.signal,
+              "all tools on these Market servers",
+              requested,
+              () => db.approveServers(chat.id, servers.filter((s) => requested.includes(s.name))),
+            );
+            return allow ? names : names.filter((name) => saved.includes(name));
+          },
           mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
           sessionId: chat.sessionId,
           history: () => db.history(chat.id, true).slice(0, -1),

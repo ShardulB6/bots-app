@@ -29,6 +29,11 @@ export function openDb(filename: string) {
     CREATE TABLE IF NOT EXISTS chats (
       id INTEGER PRIMARY KEY, botId TEXT NOT NULL REFERENCES bots(id), sessionId TEXT
     );
+    CREATE TABLE IF NOT EXISTS chatServerApprovals (
+      chatId INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      server TEXT NOT NULL REFERENCES mcpServers(name) ON DELETE CASCADE,
+      PRIMARY KEY (chatId, server)
+    );
     CREATE TABLE IF NOT EXISTS turns (
       id INTEGER PRIMARY KEY, chatId INTEGER NOT NULL REFERENCES chats(id),
       prompt TEXT NOT NULL, parts TEXT NOT NULL DEFAULT '[]',
@@ -77,6 +82,9 @@ export function openDb(filename: string) {
   // The transcript stays visible, but another agent must not inherit it on replay.
   function resetSession(botId: string) {
     db.prepare(
+      "DELETE FROM chatServerApprovals WHERE chatId IN (SELECT id FROM chats WHERE botId = ?)",
+    ).run(botId);
+    db.prepare(
       `UPDATE chats SET sessionId = NULL, contextAfter = coalesce((SELECT max(id) FROM turns), 0)
       WHERE id = (SELECT max(id) FROM chats WHERE botId = ?)`,
     ).run(botId);
@@ -96,6 +104,7 @@ export function openDb(filename: string) {
   const saveServer = db.transaction((server: MarketServer, previous?: string) => {
     if (previous && previous !== server.name)
       db.prepare("DELETE FROM mcpServers WHERE name = ?").run(previous);
+    // REPLACE deletes the old row, revoking chat approvals even on disable or edit.
     db.prepare("INSERT OR REPLACE INTO mcpServers (name, config) VALUES (?, ?)").run(
       server.name,
       JSON.stringify(server),
@@ -106,6 +115,20 @@ export function openDb(filename: string) {
     close: () => db.close(),
     servers,
     saveServer,
+    approvedServers(chatId: number) {
+      return db
+        .prepare<[number], { server: string }>("SELECT server FROM chatServerApprovals WHERE chatId = ?")
+        .all(chatId)
+        .map((row) => row.server);
+    },
+    approveServers: db.transaction((chatId: number, requested: MarketServer[]) => {
+      // The user may have changed the server while the prompt was open.
+      const save = db.prepare(
+        `INSERT OR IGNORE INTO chatServerApprovals (chatId, server)
+         SELECT ?, name FROM mcpServers WHERE name = ? AND config = ?`,
+      );
+      for (const server of requested) save.run(chatId, server.name, JSON.stringify(server));
+    }),
     removeServer(name: string) {
       db.prepare("DELETE FROM mcpServers WHERE name = ?").run(name);
     },

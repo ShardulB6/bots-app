@@ -995,6 +995,7 @@ it("offers one-time approvals and rejects pending requests on Stop", async () =>
   expect(first).toMatchObject({ bot: "Atlas", cwd: bot.cwd, title: "Shell", input: { command: "pwd" } });
   const path = "approvals/" + first.id;
   expect((await request(path, { allow: "yes" })).status).toBe(400);
+  expect((await request(path, { allow: true, forChat: true })).status).toBe(400);
   expect((await request(path, { allow: true })).status).toBe(204);
   expect((await request(path, { allow: true })).status).toBe(404);
   expect((await snapshot()).approvals[0].title).toBe("Other");
@@ -1005,6 +1006,66 @@ it("offers one-time approvals and rejects pending requests on Stop", async () =>
     running: [],
     history: [{ status: "stopped" }],
   });
+});
+
+it("remembers only approved Market servers in the current chat across restarts", async () => {
+  const file = join(tempDirectory(), "chat.sqlite");
+  let server = start(file);
+  const bot = await server.create();
+  const other = await server.create("Scout");
+  const decisions: string[][] = [];
+  async function turn(id = bot.id) {
+    server.run.mockImplementationOnce(async (req) => {
+      decisions.push(await req.approveMarket!());
+    });
+    expect((await server.post("/" + id + "/messages", { prompt: "hi" })).status).toBe(202);
+    const snapshot: Snapshot = await (await server.app.request("/api/snapshot")).json();
+    return snapshot.approvals[0];
+  }
+  const answer = async (id: string, allow: boolean, forChat = false) => {
+    const result = await server.request("approvals/" + id, { allow, forChat });
+    expect(result.status).toBe(204);
+  };
+  await server.request("market", { draft: executorDraft("cli"), botIds: null });
+  const first = await turn();
+  expect(first).toMatchObject({ canAllowForChat: true, input: ["executor"] });
+  await answer(first.id, true);
+  await answer((await turn()).id, true, true);
+  server.close();
+  server = start(file);
+  expect(await turn()).toBeUndefined();
+  expect(decisions).toEqual([["executor"], ["executor"], ["executor"]]);
+  await answer((await turn(other.id)).id, false);
+  expect(decisions.at(-1)).toEqual([]);
+
+  const draft = { ...executorDraft("cli"), name: "docs", commandLine: "docs" };
+  await server.request("market", { draft, botIds: null });
+  const added = await turn();
+  expect(added.input).toEqual(["docs"]);
+  await answer(added.id, false);
+  expect(decisions.at(-1)).toEqual(["executor"]);
+  await server.request("market/docs/remove");
+  await server.post("/" + bot.id + "/new");
+  const fresh = await turn();
+  expect(fresh.input).toEqual(["executor"]);
+  await answer(fresh.id, false);
+});
+
+it("revokes saved Market approvals on edits and ignores stale grants", async () => {
+  const { db, request, create } = start();
+  const chat = db.currentChat((await create()).id)!;
+  await request("market", { draft: executorDraft("cli"), botIds: null });
+  const original = db.servers();
+  db.approveServers(chat.id, original);
+  expect(db.approvedServers(chat.id)).toEqual(["executor"]);
+  await request("market", { previous: "executor", draft: executorDraft("app"), botIds: null });
+  expect(db.approvedServers(chat.id)).toEqual([]);
+  db.approveServers(chat.id, original);
+  expect(db.approvedServers(chat.id)).toEqual([]);
+  db.approveServers(chat.id, db.servers());
+  await request("market/executor/enabled", { enabled: false });
+  await request("market/executor/enabled", { enabled: true });
+  expect(db.approvedServers(chat.id)).toEqual([]);
 });
 
 it("recovers streamed chunks on restart and opens only archived chats in the archive", async () => {

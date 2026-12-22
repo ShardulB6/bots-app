@@ -72,6 +72,7 @@ export interface Approval {
   cwd: string;
   title: string;
   input: unknown;
+  canAllowForChat?: boolean;
 }
 export interface Activity {
   running: string[];

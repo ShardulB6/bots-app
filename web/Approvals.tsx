@@ -5,10 +5,10 @@ import { api } from "./api.ts";
 export function Approvals({ request }: { request: Approval }) {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
-  async function answer(allow: boolean) {
+  async function answer(allow: boolean, forChat = false) {
     setSaving(true);
     try {
-      await api("approvals/" + request.id, { allow });
+      await api("approvals/" + request.id, { allow, forChat });
     } catch (e) {
       setError((e as Error).message);
       setSaving(false);
@@ -27,15 +27,24 @@ export function Approvals({ request }: { request: Approval }) {
         <pre className="max-h-44 overflow-auto rounded-lg bg-white/80 p-2 text-xs whitespace-pre-wrap">
           {JSON.stringify(request.input, null, 2)}
         </pre>
-        <p className="mt-2 text-xs text-stone-600">Unanswered requests are denied after five minutes.</p>
+        <p className="mt-2 text-xs text-stone-600">
+          {request.canAllowForChat &&
+            "Chat access lasts until you start a new chat or disable the server in Market. "}
+          Unanswered requests are denied after five minutes.
+        </p>
         {error && <p role="alert">{error}</p>}
-        <div className="mt-2 flex justify-end gap-2">
+        <div className="mt-2 flex flex-wrap justify-end gap-2">
           <button className="button" disabled={saving} onClick={() => answer(false)}>
             Deny
           </button>
           <button className="button primary" disabled={saving} onClick={() => answer(true)}>
             Allow once
           </button>
+          {request.canAllowForChat && (
+            <button className="button" disabled={saving} onClick={() => answer(true, true)}>
+              Allow for this chat
+            </button>
+          )}
         </div>
       </div>
     </section>

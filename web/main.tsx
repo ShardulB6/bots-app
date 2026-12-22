@@ -258,7 +258,7 @@ function Chat({
   }
 
   return (
-    <main className="flex min-w-0 flex-1 flex-col">
+    <main className="flex min-h-0 min-w-0 flex-1 flex-col">
       <header className="flex items-center gap-2 border-b border-stone-200 px-3 py-4 sm:gap-3 sm:px-5">
         {bot.members ? (
           <BotAvatar bot={bot} members={members} working={working} />
