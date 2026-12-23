@@ -9,8 +9,10 @@ import {
   appendPart,
   type Part,
   type Approval,
+  type Schedule,
   botRemoval,
   groupCandidates,
+  scheduleLabel,
   type ChatBot,
   type ChatEvent,
 } from "../shared/chat.ts";
@@ -21,6 +23,7 @@ import { botMcp, type McpRequest } from "./botMcp.ts";
 import { botPrompt } from "./botPrompt.ts";
 import type { openDb } from "./db.ts";
 import { botNotes, InvalidNotes } from "./notes.ts";
+import { nextRun, parseSchedule } from "./schedules.ts";
 import { acp } from "./providers/acp.ts";
 import { SessionUnavailable, type Provider } from "./providers/provider.ts";
 
@@ -54,11 +57,21 @@ export function createApp(
     }
   }
   const providers = () => [...builtins, ...db.agents().map(acp)];
+  // Custom agents decide for themselves which actions need permission.
+  const actsWithoutAsking = (speaker: Bot) => db.agents().some((a) => a.id === speaker.provider);
+  const NEEDS_ASKING =
+    "Scheduled runs need Claude Code or Codex, because other agents can act without asking first.";
   const updates = new EventEmitter();
   let version = 0;
   const running = new Map<
     string,
-    { controller: AbortController; token: string; bot: ChatBot; speaker: Bot }
+    {
+      controller: AbortController;
+      token: string;
+      bot: ChatBot;
+      speaker: Bot;
+      scheduled: boolean;
+    }
   >();
   const approvals = new Map<
     string,
@@ -66,7 +79,10 @@ export function createApp(
   >();
   const activity = () => ({
     running: [...running.keys()],
-    approvals: [...approvals.values()].map((a) => a.request),
+    // The page shows the first one, so a waiting schedule must not hide requests that expire.
+    approvals: [...approvals.values()]
+      .map((a) => a.request)
+      .sort((a, b) => Number(!!a.waits) - Number(!!b.waits)),
   });
   function approval(
     bot: ChatBot,
@@ -74,12 +90,14 @@ export function createApp(
     title: string,
     input: unknown,
     remember?: () => void,
+    wording?: Approval["wording"],
   ) {
     if (signal.aborted) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
       const id = crypto.randomUUID();
       const decline = () => finish(false);
-      const timer = setTimeout(decline, 5 * 60_000);
+      const waits = running.get(bot.id)?.scheduled;
+      const timer = waits ? undefined : setTimeout(decline, 5 * 60_000);
       function finish(allow: boolean) {
         clearTimeout(timer);
         signal.removeEventListener("abort", decline);
@@ -89,7 +107,16 @@ export function createApp(
       }
       signal.addEventListener("abort", decline, { once: true });
       approvals.set(id, {
-        request: { id, bot: bot.name, cwd: bot.cwd, title, input, canAllowForChat: !!remember },
+        request: {
+          id,
+          bot: bot.name,
+          cwd: bot.cwd,
+          title,
+          input,
+          canAllowForChat: !!remember,
+          waits,
+          wording,
+        },
         finish,
         remember,
       });
@@ -99,6 +126,7 @@ export function createApp(
   let closing = false;
   function close() {
     closing = true;
+    clearInterval(timer);
     for (const { controller } of running.values()) controller.abort();
     if (!running.size) db.close();
   }
@@ -117,9 +145,11 @@ export function createApp(
       /^\/api\/(projects|folders|providers)(\/|$)/.test(url.pathname) ||
       /^\/api\/bots(\/[^/]+\/(settings|remove|location|provider|avatar))?$/.test(url.pathname);
     if (c.req.method === "POST" && c.res.ok && workspaceWrite) {
-      updates.emit("live", { version: ++version, workspaceChanged: true });
+      workspaceChanged();
     }
   });
+
+  const workspaceChanged = () => updates.emit("live", { version: ++version, workspaceChanged: true });
 
   app.get("/api/bots", (c) =>
     c.json({
@@ -504,13 +534,51 @@ export function createApp(
           throw new Error("You cannot message yourself.");
         const signal = AbortSignal.any([active.controller.signal, callSignal]);
         signal.throwIfAborted();
-        const started = startReply(bots, target, prompt, bot.name, signal);
+        const started = startReply(bots, target, prompt, bot.name, signal, active.scheduled);
         if ("error" in started) throw new Error(started.error);
         const turn = await started.done;
         if (turn.status === "stopped") throw new Error(`${target.name} was stopped.`);
         if (turn.status === "error") throw new Error(turn.error);
         const text = turn.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
         return { bot: target.name, reply: text };
+      },
+      async (args, callSignal) => {
+        const { cancel, ...values } = args;
+        if (cancel !== undefined && (cancel !== true || Object.keys(values).length))
+          throw new Error("Pass cancel: true on its own.");
+        // Text a bot reads, such as an email, must not start, change or stop unattended runs.
+        const current = db.schedule(bot.id);
+        const describe = (s: Omit<Schedule, "nextRun">) => `${scheduleLabel(s)}\n\n${s.message}`;
+        async function confirm(input: string, heading: string, button: string) {
+          const signal = AbortSignal.any([active!.controller.signal, callSignal]);
+          const wording = { heading, confirm: button };
+          if (!(await approval(bot, signal, "a recurring schedule", input, undefined, wording)))
+            throw new Error("The user did not confirm this change.");
+        }
+        if (cancel) {
+          if (current) {
+            await confirm(
+              describe(current),
+              `${bot.name} wants to cancel its schedule`,
+              "Cancel schedule",
+            );
+            db.cancelSchedule(bot.id);
+            workspaceChanged();
+          }
+        } else if (Object.keys(values).length) {
+          const wanted = parseSchedule(values);
+          if (actsWithoutAsking(speaker)) throw new Error(NEEDS_ASKING);
+          await confirm(
+            current ? `${describe(wanted)}\n\nReplaces: ${describe(current)}` : describe(wanted),
+            `${bot.name} wants to ${current ? "replace its" : "create a"} recurring schedule`,
+            current ? "Replace schedule" : "Create schedule",
+          );
+          const next = nextRun(wanted, Date.now(), db.lastScheduledRun(bot.id));
+          db.setSchedule(bot.id, { ...wanted, nextRun: next });
+          workspaceChanged();
+        }
+        const saved = db.schedule(bot.id);
+        return { schedule: saved ? { ...saved, nextRun: new Date(saved.nextRun).toString() } : null };
       },
     );
   });
@@ -556,18 +624,50 @@ export function createApp(
     return c.body(null, 204);
   });
 
+  app.post("/api/bots/:id/schedule/cancel", (c) => {
+    db.cancelSchedule(c.req.param("id"));
+    workspaceChanged();
+    return c.body(null, 204);
+  });
+
+  // Runs missed while the app was closed or the bot was busy collapse into one.
+  function runDue(now = Date.now()) {
+    const bots = db.bots();
+    for (const bot of bots) {
+      const { schedule } = bot;
+      if (!schedule) continue;
+      if (schedule.nextRun > now) {
+        // Daily times follow the computer's current time zone.
+        const next = schedule.dailyAt && nextRun(schedule, now, db.lastScheduledRun(bot.id));
+        if (next && next !== schedule.nextRun) {
+          db.moveNextRun(bot.id, next);
+          workspaceChanged();
+        }
+        continue;
+      }
+      if (running.has(bot.id)) continue;
+      // Advance first, so a failing run waits its turn instead of retrying.
+      db.scheduleRan(bot.id, now, nextRun(schedule, now, now));
+      workspaceChanged();
+      startReply(bots, bot, schedule.message, "Schedule", undefined, true);
+    }
+  }
+  const timer = setInterval(() => runDue(), 30_000);
+  timer.unref();
+
   function startReply(
     bots: ChatBot[],
     bot: ChatBot,
     prompt: string,
     sender?: string,
     parent?: AbortSignal,
+    scheduled = false,
   ) {
     // A waiting caller is still running, so cycles fail here instead of deadlocking.
     if (running.has(bot.id)) return { error: `${bot.name} is already replying.` };
     const resolved = resolveSpeakingBot(bots, bot.id);
     if (!resolved) return { error: "This group has no available lead." };
-    return { done: reply(bot, resolved.speaker, botPrompt(bots, bot.id), prompt, sender, parent) };
+    return { done: reply(bot, resolved.speaker, botPrompt(bots, bot.id), prompt, sender, parent, scheduled) };
   }
 
   async function reply(
@@ -577,6 +677,7 @@ export function createApp(
     prompt: string,
     sender?: string,
     parent?: AbortSignal,
+    scheduled = false,
   ) {
     const chat = db.currentChat(bot.id) ?? db.newChat(bot.id);
     const turn = db.start(chat.id, prompt, sender);
@@ -584,7 +685,7 @@ export function createApp(
     const stop = () => controller.abort();
     parent?.addEventListener("abort", stop, { once: true });
     const token = crypto.randomUUID();
-    running.set(bot.id, { controller, token, bot, speaker });
+    running.set(bot.id, { controller, token, bot, speaker, scheduled });
     updates.emit("activity");
     publish(bot.id, { turn });
     // Persist and stream just the new parts. The final save compacts them once.
@@ -605,6 +706,7 @@ export function createApp(
       const notes = botNotes(notesDir, speaker.id).read();
       const provider = providers().find((p) => p.id === speaker.provider);
       if (!provider) throw new Error("Choose an available provider for this bot.");
+      if (scheduled && actsWithoutAsking(speaker)) throw new Error(NEEDS_ASKING);
       const servers = db.servers();
       const mcpServers = serversFor(servers, bot.id, speaker.id);
       await provider.run(
@@ -612,6 +714,7 @@ export function createApp(
           cwd: bot.cwd,
           approve: (title, input) => approval(bot, controller.signal, title, input),
           model: speaker.model,
+          scheduled,
           systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
           mcpServers,
           approveMarket: async () => {
@@ -683,5 +786,5 @@ export function createApp(
     return c.body(null, 202);
   });
 
-  return { app, close };
+  return { app, close, runDue };
 }

@@ -2,7 +2,9 @@ import { memo, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   groupMembers,
+  scheduleLabel,
   type ChatBot,
+  type Schedule,
   type ArchiveEntry,
   type Turn,
   type Workspace,
@@ -212,6 +214,60 @@ function ProvidersButton({ open }: { open: () => void }) {
   );
 }
 
+// Beside the chat on wide windows, above it on narrow ones.
+function ScheduleCard({
+  schedule,
+  busy,
+  cancel,
+}: {
+  schedule: Schedule;
+  busy: boolean;
+  cancel: () => void;
+}) {
+  const next = new Date(schedule.nextRun).toLocaleString([], {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return (
+    <aside
+      aria-label="Schedule"
+      className="mx-3 mt-3 shrink-0 self-stretch rounded-2xl border border-stone-200 bg-stone-50 text-sm shadow-sm lg:ml-0 lg:w-64 lg:self-start"
+    >
+      <h2 className="px-4 pt-3 text-xs font-medium text-stone-500">Schedule</h2>
+      <div className="flex items-start gap-3 px-4 py-3">
+        <Icon name="clock" />
+        <div className="min-w-0 flex-1">
+          <p className="font-medium">
+            {scheduleLabel(schedule)}
+          </p>
+          <p className="text-xs leading-5 text-stone-500">Next: {next}</p>
+          <p
+            className="mt-2 line-clamp-2 wrap-anywhere text-stone-600 lg:line-clamp-5"
+            title={schedule.message}
+          >
+            {schedule.message}
+          </p>
+          <p className="mt-2 text-xs leading-5 text-stone-500">
+            Each run waits for you to approve every action, such as sending an email.
+          </p>
+        </div>
+      </div>
+      <div className="border-t border-stone-200 p-2">
+        <button
+          className="w-full rounded-lg px-2 py-1.5 text-left font-medium text-red-700 enabled:hover:bg-stone-100"
+          disabled={busy}
+          onClick={cancel}
+        >
+          Cancel schedule
+        </button>
+      </div>
+    </aside>
+  );
+}
+
 function Chat({
   bot,
   members,
@@ -243,7 +299,7 @@ function Chat({
     .map((member, index) => (index === 0 ? `${member.name} (lead)` : member.name))
     .join(", ");
   const path = "bots/" + bot.id;
-  async function action(route: "messages" | "stop" | "new") {
+  async function action(route: "messages" | "stop" | "new" | "schedule/cancel") {
     if (busy) return;
     setBusy(true);
     setError("");
@@ -325,78 +381,85 @@ function Chat({
           <span className="hidden sm:inline">New chat</span>
         </button>
       </header>
-      {turns.length ? (
-        <Messages bot={speaker} turns={turns} />
-      ) : (
-        <div className="m-auto min-h-0 max-w-lg overflow-auto p-6 text-center wrap-anywhere">
-          {online && (
-            <>
-              <BotAvatar bot={bot} members={members} className="mx-auto size-16" />
-              <h2 className="mt-4 text-2xl font-semibold tracking-tight">Chat with {bot.name}</h2>
-              <p className="mt-2 line-clamp-3 text-stone-500">
-                {bot.role || "Send a message to get started."}
-              </p>
-            </>
+      <div className="flex min-h-0 flex-1 flex-col-reverse lg:flex-row">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {turns.length ? (
+            <Messages bot={speaker} turns={turns} />
+          ) : (
+            <div className="m-auto min-h-0 max-w-lg overflow-auto p-6 text-center wrap-anywhere">
+              {online && (
+                <>
+                  <BotAvatar bot={bot} members={members} className="mx-auto size-16" />
+                  <h2 className="mt-4 text-2xl font-semibold tracking-tight">Chat with {bot.name}</h2>
+                  <p className="mt-2 line-clamp-3 text-stone-500">
+                    {bot.role || "Send a message to get started."}
+                  </p>
+                </>
+              )}
+            </div>
           )}
-        </div>
-      )}
-      <div className="mx-auto w-full max-w-3xl px-5 pt-3 pb-7">
-        {online === false && <p role="alert">Connection lost. Reconnecting…</p>}
-        {error && <p role="alert">{error}</p>}
-        <form
-          className="rounded-3xl border border-stone-300 p-3 shadow-sm focus-within:border-stone-500"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (draft.trim() && online && !working) void action("messages");
-          }}
-        >
-          <textarea
-            className="max-h-52 w-full resize-none px-2 pt-1 outline-none [field-sizing:content]"
-            aria-label="Message"
-            rows={2}
-            placeholder={`Message ${bot.name}…`}
-            autoFocus
-            value={draft}
-            onChange={(e) => writeDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+          <div className="mx-auto w-full max-w-3xl px-5 pt-3 pb-7">
+            {online === false && <p role="alert">Connection lost. Reconnecting…</p>}
+            {error && <p role="alert">{error}</p>}
+            <form
+              className="rounded-3xl border border-stone-300 p-3 shadow-sm focus-within:border-stone-500"
+              onSubmit={(e) => {
                 e.preventDefault();
-                e.currentTarget.form?.requestSubmit();
-              }
-            }}
-          />
-          <div className="mt-2 flex items-center justify-between gap-2 pl-2">
-            <button
-              type="button"
-              disabled={working}
-              title={`Change provider and model for ${speaker.name}`}
-              onClick={() => edit({ kind: "provider", bot: speaker })}
-              className="flex min-w-0 items-center gap-2 rounded-md py-1 pr-2 text-[13px] text-stone-500 hover:bg-stone-100"
+                if (draft.trim() && online && !working) void action("messages");
+              }}
             >
-              <Icon name="terminal" />
-              <span className="truncate">
-                {providers.find((p) => p.id === speaker.provider)?.name ?? "Unknown provider"}
-                {speaker.model && " · " + speaker.model}
-              </span>
-              <Icon name="chevron" />
-            </button>
-            {working ? (
-              <button
-                type="button"
-                className="round"
-                aria-label="Stop"
-                disabled={busy}
-                onClick={() => action("stop")}
-              >
-                <span className="size-3 rounded-xs bg-white" />
-              </button>
-            ) : (
-              <button className="round" aria-label="Send" disabled={busy || !draft.trim() || !online}>
-                <Icon name="send" />
-              </button>
-            )}
+              <textarea
+                className="max-h-52 w-full resize-none px-2 pt-1 outline-none [field-sizing:content]"
+                aria-label="Message"
+                rows={2}
+                placeholder={`Message ${bot.name}…`}
+                autoFocus
+                value={draft}
+                onChange={(e) => writeDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    e.currentTarget.form?.requestSubmit();
+                  }
+                }}
+              />
+              <div className="mt-2 flex items-center justify-between gap-2 pl-2">
+                <button
+                  type="button"
+                  disabled={working}
+                  title={`Change provider and model for ${speaker.name}`}
+                  onClick={() => edit({ kind: "provider", bot: speaker })}
+                  className="flex min-w-0 items-center gap-2 rounded-md py-1 pr-2 text-[13px] text-stone-500 hover:bg-stone-100"
+                >
+                  <Icon name="terminal" />
+                  <span className="truncate">
+                    {providers.find((p) => p.id === speaker.provider)?.name ?? "Unknown provider"}
+                    {speaker.model && " · " + speaker.model}
+                  </span>
+                  <Icon name="chevron" />
+                </button>
+                {working ? (
+                  <button
+                    type="button"
+                    className="round"
+                    aria-label="Stop"
+                    disabled={busy}
+                    onClick={() => action("stop")}
+                  >
+                    <span className="size-3 rounded-xs bg-white" />
+                  </button>
+                ) : (
+                  <button className="round" aria-label="Send" disabled={busy || !draft.trim() || !online}>
+                    <Icon name="send" />
+                  </button>
+                )}
+              </div>
+            </form>
           </div>
-        </form>
+        </div>
+        {bot.schedule && (
+          <ScheduleCard schedule={bot.schedule} busy={busy} cancel={() => action("schedule/cancel")} />
+        )}
       </div>
     </main>
   );

@@ -1,3 +1,4 @@
+import { MIN_SCHEDULE_HOURS } from "../shared/chat.ts";
 import { type Bot, isGroupBot, MAX_BOT_NOTES_CHARS, resolveSpeakingBot } from "../shared/bots.ts";
 
 // Wording carried over from the old fork, where it was tuned against real models.
@@ -24,6 +25,22 @@ export const BOT_MESSAGE_TOOL = {
       message: { type: "string", maxLength: 120_000 },
     },
     required: ["bot", "message"],
+    additionalProperties: false,
+  },
+} as const;
+
+export const BOT_SCHEDULE_TOOL = {
+  name: "bot_schedule",
+  description:
+    `This chat's one recurring schedule, which outlives this session. Use it when the user asks for something regularly. Pass \`message\` with \`everyHours\` or \`dailyAt\` to set or replace it; the app then sends you \`message\` here on each run. Pass \`cancel\` to stop it, or nothing to read it. The user confirms every change. Runs must be at least ${MIN_SCHEDULE_HOURS} hours apart; if the user wants more frequent checks, say so instead of working around it.`,
+  inputSchema: {
+    type: "object",
+    properties: {
+      message: { type: "string", maxLength: 10_000 },
+      everyHours: { type: "integer", minimum: MIN_SCHEDULE_HOURS, maximum: 168 },
+      dailyAt: { type: "string", description: "Local 24-hour time, HH:MM" },
+      cancel: { type: "boolean" },
+    },
     additionalProperties: false,
   },
 } as const;

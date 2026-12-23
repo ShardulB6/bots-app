@@ -12,6 +12,8 @@ export interface TurnRequest {
   /** For providers that must authorize entire servers before starting a turn. */
   approveMarket?: () => Promise<string[]>;
   prompt: string;
+  /** Nobody may be watching, so every action must be approved, whatever was allowed before. */
+  scheduled?: boolean;
   sessionId: string | null;
   history?: () => Turn[];
   approve?: (title: string, input: unknown) => Promise<boolean>;

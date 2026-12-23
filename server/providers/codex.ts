@@ -1,67 +1,187 @@
+import { existsSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   SessionUnavailable,
   probe,
   runJsonLines,
   type Provider,
   type ProviderEvent,
+  type TurnRequest,
 } from "./provider.ts";
 
-export function codexStream(emit: (event: ProviderEvent) => void) {
+type Json = Record<string, any>;
+
+// Saved "always allow" choices would skip the user, so find each one and ask instead.
+function alwaysAsk(saved: Json | null | undefined): Json {
+  const ask: Json = {};
+  for (const [key, value] of Object.entries(saved ?? {})) {
+    if (key === "approval_mode" || key === "default_tools_approval_mode") {
+      if (value) ask[key] = "prompt";
+    } else if (value && typeof value === "object" && !Array.isArray(value)) {
+      const inner = alwaysAsk(value);
+      if (Object.keys(inner).length) ask[key] = inner;
+    }
+  }
+  return ask;
+}
+
+// A saved command rule can run a command unasked and outside the sandbox.
+function hasRules(layers: { name: Json }[]) {
+  return layers.some(({ name }) => {
+    const folder = name.dotCodexFolder ?? (name.file && dirname(name.file));
+    const rules = folder && join(folder, "rules");
+    return rules && existsSync(rules) && readdirSync(rules).length > 0;
+  });
+}
+
+/** One turn over Codex's app-server protocol, starting from the reply to `initialize`. */
+export function codexStream(
+  emit: (event: ProviderEvent) => void,
+  turn: Pick<TurnRequest, "cwd" | "prompt" | "systemPrompt" | "sessionId" | "model"> &
+    Partial<TurnRequest>,
+) {
   let complete = false;
-  let lastMessage: string | undefined;
   let error = "";
+  let thread = "";
+  let lastMessage: string | undefined;
   const seen = new Set<string>();
   const messages = new Map<string, string>();
+  const edits = new Map<string, unknown>();
+
+  function text(id: string, part: string) {
+    if (!part) return;
+    emit({ type: "text", text: (lastMessage && lastMessage !== id ? "\n\n" : "") + part });
+    lastMessage = id;
+    messages.set(id, (messages.get(id) ?? "") + part);
+  }
+
+  function tool(item: Json) {
+    if (seen.has(item.id)) return;
+    const [name, input] =
+      item.type === "commandExecution"
+        ? ["Shell", item.command]
+        : item.type === "fileChange"
+          ? ["Edit", item.changes]
+          : item.type === "webSearch"
+            ? ["Search", item.query]
+            : item.type === "mcpToolCall" || item.type === "dynamicToolCall"
+              ? [item.tool, item.arguments]
+              : [];
+    if (!name) return;
+    seen.add(item.id);
+    lastMessage = undefined;
+    emit({ type: "tool", name, input });
+  }
+
+  /** What to show the user, and how to phrase their answer. Null when they can't answer it. */
+  function question(method: string, params: Json) {
+    const decide = (allowed: boolean) => ({ decision: allowed ? "accept" : "decline" });
+    if (method === "item/commandExecution/requestApproval") {
+      const { command, cwd, reason, networkApprovalContext } = params;
+      const input = { command, cwd, reason, network: networkApprovalContext ?? undefined };
+      return { title: "Shell", input, answer: decide };
+    }
+    if (method === "item/fileChange/requestApproval") {
+      const input = { changes: edits.get(params.itemId), folder: params.grantRoot, reason: params.reason };
+      return { title: "Edit", input, answer: decide };
+    }
+    const meta = params._meta;
+    if (method === "mcpServer/elicitation/request" && meta?.codex_approval_kind === "mcp_tool_call") {
+      return {
+        title: `${meta.tool_name ?? "a tool"} on ${meta.connector_name ?? params.serverName}`,
+        input: meta.tool_params ?? params.message,
+        answer: (allowed: boolean) =>
+          allowed
+            ? { action: "accept", content: {}, _meta: null }
+            : { action: "decline", content: null, _meta: null },
+      };
+    }
+    return null;
+  }
+
+  function open(respond: (data: object) => void, config?: Json) {
+    const params = {
+      cwd: turn.cwd,
+      model: turn.model || null,
+      developerInstructions: turn.systemPrompt,
+      // Codex can otherwise have a model review requests instead of the user.
+      approvalsReviewer: "user",
+      approvalPolicy: "on-request",
+      sandbox: turn.scheduled ? "read-only" : "workspace-write",
+      config,
+    };
+    respond(
+      turn.sessionId
+        ? {
+            id: "thread",
+            method: "thread/resume",
+            params: { ...params, threadId: turn.sessionId, excludeTurns: true },
+          }
+        : { id: "thread", method: "thread/start", params },
+    );
+  }
+
   return {
-    line(line: string) {
+    interactive: true,
+    get finished() {
+      return complete;
+    },
+    line(line: string, respond: (data: object) => void = () => {}) {
       if (!line.trim()) return;
-      const record = JSON.parse(line);
-      if (record.type === "thread.started") emit({ type: "session", id: record.thread_id });
-      if (record.type === "turn.completed") complete = true;
-      // A recoverable connection error can precede a successful turn.
-      if (record.type === "error") error = record.message;
-      if (record.type === "turn.failed")
-        throw new Error(record.error?.message || error || "Codex failed.");
-      const item = record.item;
-      if (!item || !record.type.startsWith("item.")) return;
-      if (item.type === "agent_message") {
-        const previous = messages.get(item.id) ?? "";
-        const text = item.text?.slice(previous.length);
-        if (text) {
-          emit({ type: "text", text: (lastMessage && lastMessage !== item.id ? "\n\n" : "") + text });
-          lastMessage = item.id;
+      const { id, method, params, result, error: failed } = JSON.parse(line);
+      if (failed) throw new Error(failed.message || "Codex failed.");
+      if (method && id !== undefined) {
+        const asked = question(method, params);
+        if (!asked) {
+          respond({ id, error: { code: -32601, message: "Not supported here. Ask in the chat." } });
+          return;
         }
-        messages.set(item.id, item.text);
+        void Promise.resolve(turn.approve?.(asked.title, asked.input)).then((allowed) =>
+          respond({ id, result: asked.answer(!!allowed) }),
+        );
         return;
       }
-      if (seen.has(item.id)) return;
-      seen.add(item.id);
-      if (
-        [
-          "command_execution",
-          "mcp_tool_call",
-          "file_change",
-          "web_search",
-          "dynamic_tool_call",
-        ].includes(item.type)
-      )
-        lastMessage = undefined;
-      switch (item.type) {
-        case "command_execution":
-          emit({ type: "tool", name: "Shell", input: item.command });
-          break;
-        case "mcp_tool_call":
-          emit({ type: "tool", name: item.tool, input: item.arguments });
-          break;
-        case "file_change":
-          emit({ type: "tool", name: "Edit", input: item.changes });
-          break;
-        case "web_search":
-          emit({ type: "tool", name: "Search", input: item.query });
-          break;
-        case "dynamic_tool_call":
-          emit({ type: "tool", name: item.tool, input: item.arguments });
-          break;
+      if (id === "initialize") {
+        respond({ method: "initialized" });
+        const params = { cwd: turn.cwd, includeLayers: true };
+        if (turn.scheduled) respond({ id: "config", method: "config/read", params });
+        else open(respond);
+      } else if (id === "config") {
+        // A shorter path would replace the server's other settings.
+        const config: Json = {};
+        // Codex can't be told to ignore the rules, so go without the shell.
+        if (hasRules(result.layers)) config["features.shell_tool"] = false;
+        for (const group of ["apps", "mcp_servers"])
+          for (const [name, saved] of Object.entries<Json>(result.config[group] ?? {})) {
+            if (name === "bots") continue;
+            const ask = alwaysAsk(saved);
+            // Without a mode, Codex skips asking for tools that call themselves read-only.
+            if (group === "mcp_servers") ask.default_tools_approval_mode = "prompt";
+            for (const [key, value] of Object.entries(ask)) config[`${group}.${name}.${key}`] = value;
+          }
+        open(respond, config);
+      } else if (id === "thread") {
+        thread = result.thread.id;
+        emit({ type: "session", id: thread });
+        const input = [{ type: "text", text: turn.prompt, text_elements: [] }];
+        respond({ id: "turn", method: "turn/start", params: { threadId: thread, input } });
+      }
+      const item = params?.item;
+      if (item?.type === "fileChange") edits.set(item.id, item.changes);
+      // Sub-agents report on their own threads.
+      if (!thread || params?.threadId !== thread) return;
+      if (method === "item/agentMessage/delta") text(params.itemId, params.delta);
+      else if (method === "item/started" || method === "item/completed") {
+        if (item.type === "agentMessage")
+          text(item.id, item.text.slice((messages.get(item.id) ?? "").length));
+        else tool(item);
+      } else if (method === "error") {
+        // A recoverable connection error can precede a successful turn.
+        error = params.error.message;
+      } else if (method === "turn/completed") {
+        if (params.turn.status !== "completed")
+          throw new Error(params.turn.error?.message || error || "Codex stopped early.");
+        complete = true;
       }
     },
     finish() {
@@ -70,7 +190,22 @@ export function codexStream(emit: (event: ProviderEvent) => void) {
   };
 }
 
-// Each -c override is a TOML inline table, scoped to this exec process.
+// Ways to act that never ask.
+const UNATTENDED_OFF = [
+  "hooks",
+  "plugins",
+  "remote_plugin",
+  "browser_use",
+  "browser_use_external",
+  "browser_use_full_cdp_access",
+  "in_app_browser",
+  "computer_use",
+  "in_app_local_automation",
+  "skill_mcp_dependency_install",
+];
+const WEEK = 7 * 24 * 60 * 60;
+
+// Each -c override is a TOML inline table, scoped to this process.
 function table(values: Record<string, string>) {
   return (
     "{" +
@@ -105,43 +240,45 @@ export const codex: Provider = {
       models: catalog.filter((m) => m.visibility === "list").map((m) => m.slug),
     };
   },
-  async run({ cwd, prompt, model, sessionId, systemPrompt, mcpUrl, mcpServers, approveMarket }, emit, signal) {
-    const args = ["exec", "--sandbox", "workspace-write"];
-    if (sessionId) args.push("resume");
-    args.push(
-      "--json",
-      "--skip-git-repo-check",
-      "-c",
-      `developer_instructions=${JSON.stringify(systemPrompt)}`,
-      "-c",
-      `mcp_servers.bots.url=${JSON.stringify(mcpUrl)}`,
-      "-c",
-      "mcp_servers.bots.tool_timeout_sec=3600",
-      "-c",
-      'mcp_servers.bots.default_tools_approval_mode="approve"',
-    );
-    // exec cannot ask mid-turn. Only enable servers approved for this invocation.
+  async run(turn, emit, signal) {
+    const { mcpUrl, mcpServers, approveMarket, scheduled } = turn;
+    const args = ["app-server"];
+    const set = (value: string) => args.push("-c", value);
+    set(`mcp_servers.bots.url=${JSON.stringify(mcpUrl)}`);
+    set(`mcp_servers.bots.tool_timeout_sec=${scheduled ? WEEK : 3600}`);
+    set('mcp_servers.bots.default_tools_approval_mode="approve"');
+    if (scheduled) {
+      for (const feature of UNATTENDED_OFF) args.push("--disable", feature);
+      set('web_search="disabled"');
+      // Connectors from the user's ChatGPT account, such as Gmail.
+      set('apps._default.default_tools_approval_mode="prompt"');
+    }
+    // In a chat, one answer covers a Market server for the turn. Scheduled runs ask about every call.
     const market = Object.entries(mcpServers ?? {});
-    const allowed = market.length ? await approveMarket?.() : [];
+    const allowed = market.length && !scheduled ? await approveMarket?.() : [];
     for (const [name, t] of market) {
-      if (!allowed?.includes(name)) {
-        args.push("-c", `mcp_servers.${name}={enabled=false,url="http://127.0.0.1"}`);
+      if (!scheduled && !allowed?.includes(name)) {
+        set(`mcp_servers.${name}={enabled=false,url="http://127.0.0.1"}`);
         continue;
       }
       const fields =
         t.type === "http"
           ? `url=${JSON.stringify(t.url)},http_headers=${table(t.headers)}`
           : `command=${JSON.stringify(t.command)},args=${JSON.stringify(t.args)},env=${table(t.env)}`;
-      args.push("-c", `mcp_servers.${name}={${fields},default_tools_approval_mode="approve"}`);
+      const mode = scheduled ? "prompt" : "approve";
+      set(`mcp_servers.${name}={${fields},default_tools_approval_mode="${mode}"}`);
     }
-    if (model) args.push("--model", model);
-    if (sessionId) args.push(sessionId);
-    args.push("-");
+    const hello = {
+      id: "initialize",
+      method: "initialize",
+      params: { clientInfo: { name: "bots", title: "Bots", version: "1" }, capabilities: null },
+    };
     try {
-      await runJsonLines("codex", args, cwd, prompt, signal, codexStream(emit));
+      const stream = codexStream(emit, turn);
+      await runJsonLines("codex", args, turn.cwd, JSON.stringify(hello) + "\n", signal, stream);
     } catch (error) {
       if (
-        sessionId &&
+        turn.sessionId &&
         /no (?:rollout|session|thread) found|(?:thread|session) (?:not found|does not exist)/i.test(
           (error as Error).message,
         )

@@ -15,8 +15,9 @@ import {
   type Snapshot,
 } from "../shared/chat.ts";
 import { createApp } from "./app.ts";
-import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL } from "./botPrompt.ts";
+import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL, BOT_SCHEDULE_TOOL } from "./botPrompt.ts";
 import { openDb } from "./db.ts";
+import { nextRun } from "./schedules.ts";
 import { fake } from "./providers/fake.ts";
 import { SessionUnavailable } from "./providers/provider.ts";
 
@@ -38,7 +39,7 @@ function start(filename = ":memory:") {
   const dataDir = filename === ":memory:" ? tempDirectory() : dirname(filename);
   const notesDir = join(dataDir, "notes");
   const workspacesDir = join(dataDir, "workspaces");
-  const { app, close } = createApp(
+  const { app, close, runDue } = createApp(
     db,
     [
       { ...fake, run },
@@ -86,7 +87,7 @@ function start(filename = ":memory:") {
       }
     };
   }
-  return { app, db, run, other, create, post, request, add, subscribe, close, notesDir, workspacesDir };
+  return { app, db, run, other, create, post, request, add, subscribe, close, runDue, notesDir, workspacesDir };
 }
 
 it("streams text and tool calls, then restores history and resumes after a restart", async () => {
@@ -431,7 +432,7 @@ it("exposes the bot tools to the active turn and refreshes notes on resume", asy
   });
   expect((await rpc("notifications/initialized", {}, null)).status).toBe(202);
   expect(await (await rpc("tools/list")).json()).toMatchObject({
-    result: { tools: [BOT_NOTES_TOOL, BOT_MESSAGE_TOOL] },
+    result: { tools: [BOT_NOTES_TOOL, BOT_MESSAGE_TOOL, BOT_SCHEDULE_TOOL] },
   });
   const response = (notes: string) => ({
     result: { content: [{ type: "text", text: JSON.stringify({ bot: bot.name, notes }) }] },
@@ -1204,4 +1205,222 @@ it("allows renaming and repairing an existing cross-project group", async () => 
   expect((await change([a.id, b.id])).status).toBe(200);
   expect((await change([b.id, a.id])).status).toBe(400);
   expect((await change([a.id])).status).toBe(200);
+});
+
+it("confirms, runs, persists and cancels a schedule without allowing 24/7 checking", async () => {
+  const HOUR = 3_600_000;
+  const filename = join(tempDirectory(), "bots.sqlite");
+  const { app, db, run, create, post, request, runDue, close } = start(filename);
+  const bot = await create();
+  let release = () => {};
+  run.mockImplementation(() => new Promise<void>((resolve) => (release = resolve)));
+  await post(`/${bot.id}/messages`, { prompt: "Check my email every 5 hours" });
+  const { mcpUrl } = run.mock.calls[0][0];
+  const call = (args: object) => callTool(app, mcpUrl, args, "bot_schedule");
+  const pending = async () =>
+    ((await (await app.request("/api/snapshot")).json()) as Snapshot).approvals;
+
+  for (const args of [
+    { message: "Check", everyHours: 4 },
+    { message: "Check", everyHours: 0 },
+    { message: "Check", everyHours: 5.5 },
+    { message: "Check", dailyAt: "25:00" },
+    { message: "Check", everyHours: 5, dailyAt: "09:00" },
+    { message: "Check" },
+    { everyHours: 5 },
+    { cancel: true, message: "Check", everyHours: 5 },
+  ])
+    expect((await call(args)).result.isError).toBe(true);
+  expect(await pending()).toEqual([]);
+
+  const answer = async (args: object, allow: boolean) => {
+    const result = call(args);
+    await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
+    await request("approvals/" + (await pending())[0].id, { allow });
+    return (await result).result;
+  };
+  expect((await answer({ message: "Check", everyHours: 5 }, false)).isError).toBe(true);
+  expect(db.schedule(bot.id)).toBeUndefined();
+  expect((await answer({ message: "Check email", everyHours: 5 }, true)).isError).toBeFalsy();
+  const first = db.schedule(bot.id)!.nextRun;
+  expect(first).toBeGreaterThan(Date.now() + 5 * HOUR - 10_000);
+
+  // A busy bot keeps its run, and several missed runs become one.
+  runDue(first + 24 * HOUR);
+  expect(run).toHaveBeenCalledTimes(1);
+  release();
+  await vi.waitFor(async () => expect(db.history(db.currentChat(bot.id)!.id)[0].status).toBe("done"));
+  runDue(first - 1);
+  expect(run).toHaveBeenCalledTimes(1);
+  const ran = first + 24 * HOUR;
+  runDue(ran);
+  runDue(ran);
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+  expect(db.history(db.currentChat(bot.id)!.id)[1]).toMatchObject({
+    prompt: "Check email",
+    sender: "Schedule",
+  });
+  expect(db.schedule(bot.id)!.nextRun).toBe(ran + 5 * HOUR);
+  release();
+  await vi.waitFor(async () => expect(db.history(db.currentChat(bot.id)!.id)[1].status).toBe("done"));
+  runDue(ran + 5 * HOUR - 1);
+  expect(run).toHaveBeenCalledTimes(2);
+  close();
+
+  const second = start(filename);
+  expect(second.db.schedule(bot.id)?.message).toBe("Check email");
+  await second.post(`/${bot.id}/schedule/cancel`);
+  expect(second.db.schedule(bot.id)).toBeUndefined();
+  expect(second.db.lastScheduledRun(bot.id)).toBe(ran);
+  second.runDue(ran + 100 * HOUR);
+  expect(second.run).not.toHaveBeenCalled();
+});
+
+it("keeps daily schedules on local time and five hours after the last run", () => {
+  const at = (day: number, hour: number) => new Date(2026, 5, day, hour).getTime();
+  const daily = { message: "Check", dailyAt: "09:00" };
+  expect(nextRun(daily, at(1, 8), null)).toBe(at(1, 9));
+  expect(nextRun(daily, at(1, 9), null)).toBe(at(2, 9));
+  // Replacing or recreating a schedule cannot squeeze in an early run, even if the clock moved back.
+  expect(nextRun({ message: "Check", everyHours: 5 }, at(1, 8), at(1, 9))).toBe(at(1, 14));
+  expect(nextRun(daily, at(1, 4), at(1, 4))).toBe(at(1, 9));
+  expect(nextRun(daily, at(1, 8), at(1, 7))).toBe(at(2, 9));
+});
+
+it("confirms bot changes to a schedule and keeps the gap across replacements", async () => {
+  const at = (day: number, hour: number) => new Date(2026, 5, day, hour).getTime();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(at(1, 8));
+  cleanup.push(() => clock.mockRestore());
+  const { app, db, run, create, post, request, runDue } = start();
+  const bot = await create();
+  run.mockImplementation(
+    (_, __, signal) => new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve())),
+  );
+  await post(`/${bot.id}/messages`, { prompt: "Schedule" });
+  const { mcpUrl } = run.mock.calls[0][0];
+  const pending = async () =>
+    ((await (await app.request("/api/snapshot")).json()) as Snapshot).approvals;
+  const answer = async (args: object, allow: boolean) => {
+    const result = callTool(app, mcpUrl, args, "bot_schedule");
+    await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
+    const [approval] = await pending();
+    await request("approvals/" + approval.id, { allow });
+    return { approval, result: (await result).result };
+  };
+  const read = async () =>
+    JSON.parse((await callTool(app, mcpUrl, {}, "bot_schedule")).result.content[0].text).schedule;
+
+  // Nothing to cancel, so nothing to confirm.
+  expect((await callTool(app, mcpUrl, { cancel: true }, "bot_schedule")).result.isError).toBeFalsy();
+  const created = await answer({ message: "Check", everyHours: 6 }, true);
+  expect(created.approval).toMatchObject({
+    input: "Every 6 hours\n\nCheck",
+    wording: { confirm: "Create schedule" },
+  });
+  expect(await read()).toMatchObject({ message: "Check", everyHours: 6 });
+
+  // The last run was at 07:00, so 09:00 today is too soon.
+  db.scheduleRan(bot.id, at(1, 7), at(1, 13));
+  const replaced = await answer({ message: "Daily", dailyAt: "09:00" }, true);
+  expect(replaced.approval).toMatchObject({ wording: { confirm: "Replace schedule" } });
+  expect(replaced.approval.input).toContain("Replaces: Every 6 hours");
+  expect(db.schedule(bot.id)).toEqual({
+    message: "Daily",
+    dailyAt: "09:00",
+    everyHours: undefined,
+    nextRun: at(2, 9),
+  });
+
+  // A time computed in another time zone is corrected before it is due.
+  db.moveNextRun(bot.id, at(2, 6));
+  runDue(at(1, 20));
+  expect(db.schedule(bot.id)!.nextRun).toBe(at(2, 9));
+
+  expect((await answer({ cancel: true }, false)).result.isError).toBe(true);
+  expect(db.schedule(bot.id)).toBeDefined();
+  expect((await answer({ cancel: true }, true)).result.isError).toBeFalsy();
+  expect(await read()).toBeNull();
+  await answer({ message: "Again", dailyAt: "09:00" }, true);
+  expect(db.schedule(bot.id)!.nextRun).toBe(at(2, 9));
+
+  // Stopping the turn drops a pending confirmation, also over a streamed response.
+  const streamed = await app.request(mcpUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "bot_schedule", arguments: { cancel: true } },
+    }),
+  });
+  await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
+  await post(`/${bot.id}/stop`);
+  expect(await streamed.text()).toContain('"isError":true');
+  expect(await pending()).toEqual([]);
+  expect(db.schedule(bot.id)).toBeDefined();
+
+  // A deleted bot no longer runs.
+  await vi.waitFor(async () => expect((await post(`/${bot.id}/remove`)).status).toBe(200));
+  runDue(at(9, 9));
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("holds every action of a scheduled run, and of bots it messages, until the user answers", async () => {
+  const { app, db, run, create, post, request, runDue } = start();
+  const bot = await create();
+  const scout = await create("Scout");
+  const pending = async () =>
+    ((await (await app.request("/api/snapshot")).json()) as Snapshot).approvals;
+  const untilStopped = (signal: AbortSignal) =>
+    new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+  run.mockImplementation((_, __, signal) => untilStopped(signal));
+
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  cleanup.push(() => vi.useRealTimers());
+  db.setSchedule(bot.id, { message: "Check email", everyHours: 5, nextRun: 1 });
+  runDue(1);
+  const scheduled = run.mock.calls[0][0];
+  expect(scheduled.scheduled).toBe(true);
+  const sent = scheduled.approve!("send on mail", { to: "sam" });
+  await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
+
+  // A request that expires is shown ahead of one that waits.
+  await post(`/${scout.id}/messages`, { prompt: "hi" });
+  const chat = run.mock.calls[1][0];
+  expect(chat.scheduled).toBe(false);
+  const expiring = chat.approve!("Shell", {});
+  expect((await pending()).map((a) => a.title)).toEqual(["Shell", "send on mail"]);
+  vi.advanceTimersByTime(7 * 24 * 3_600_000);
+  expect(await expiring).toBe(false);
+  const [email] = await pending();
+  expect(email).toMatchObject({ waits: true, canAllowForChat: false, input: { to: "sam" } });
+  await request("approvals/" + email.id, { allow: true });
+  expect(await sent).toBe(true);
+
+  await post(`/${scout.id}/stop`);
+  const asked = callTool(app, scheduled.mcpUrl, { bot: "Scout", message: "Reply to Sam" });
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(3));
+  expect(run.mock.calls[2][0].scheduled).toBe(true);
+  const held = run.mock.calls[2][0].approve!("send on mail", { to: "sam" });
+  await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
+  await post(`/${bot.id}/stop`);
+  expect(await held).toBe(false);
+  expect(await pending()).toEqual([]);
+  await asked;
+});
+
+it("refuses scheduled runs for agents that can act without asking", async () => {
+  const { db, add, create, post, runDue } = start();
+  const bot = await create();
+  const agent = await add<{ id: string }>("providers", { name: "Custom", command: ["custom"] });
+  db.setSchedule(bot.id, { message: "Check", everyHours: 5, nextRun: 1 });
+  expect((await post(`/${bot.id}/provider`, { provider: agent.id })).status).toBe(204);
+  runDue(1);
+  await vi.waitFor(() =>
+    expect(db.history(db.currentChat(bot.id)!.id)[0]).toMatchObject({
+      status: "error",
+      error: expect.stringContaining("Claude Code or Codex"),
+    }),
+  );
 });
