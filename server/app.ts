@@ -22,6 +22,7 @@ import { BOT_SPRITES } from "../web/bots/sprites.ts";
 import { botMcp, type McpRequest } from "./botMcp.ts";
 import { botPrompt } from "./botPrompt.ts";
 import type { openDb } from "./db.ts";
+import { recap, searchHistory } from "./history.ts";
 import { botNotes, InvalidNotes } from "./notes.ts";
 import { nextRun, parseSchedule } from "./schedules.ts";
 import { acp } from "./providers/acp.ts";
@@ -580,6 +581,8 @@ export function createApp(
         const saved = db.schedule(bot.id);
         return { schedule: saved ? { ...saved, nextRun: new Date(saved.nextRun).toString() } : null };
       },
+      // Only what this agent was part of: a new provider must not read the old one's messages.
+      (query, before) => searchHistory(db.history(db.currentChat(bot.id)!.id, true), query, before),
     );
   });
 
@@ -709,45 +712,65 @@ export function createApp(
       if (scheduled && actsWithoutAsking(speaker)) throw new Error(NEEDS_ASKING);
       const servers = db.servers();
       const mcpServers = serversFor(servers, bot.id, speaker.id);
-      await provider.run(
-        {
-          cwd: bot.cwd,
-          approve: (title, input) => approval(bot, controller.signal, title, input),
-          model: speaker.model,
-          scheduled,
-          systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
-          mcpServers,
-          approveMarket: async () => {
-            const saved = db.approvedServers(chat.id);
-            const names = Object.keys(mcpServers);
-            const requested = names.filter((name) => !saved.includes(name));
-            if (!requested.length) return names;
-            const allow = await approval(
-              bot,
-              controller.signal,
-              "all tools on these Market servers",
-              requested,
-              () => db.approveServers(chat.id, servers.filter((s) => requested.includes(s.name))),
-            );
-            return allow ? names : names.filter((name) => saved.includes(name));
+      let market: Promise<string[]> | undefined;
+      async function askMarket() {
+        const saved = db.approvedServers(chat.id);
+        const names = Object.keys(mcpServers);
+        const requested = names.filter((name) => !saved.includes(name));
+        if (!requested.length) return names;
+        const allow = await approval(
+          bot,
+          controller.signal,
+          "all tools on these Market servers",
+          requested,
+          () => db.approveServers(chat.id, servers.filter((s) => requested.includes(s.name))),
+        );
+        return allow ? names : names.filter((name) => saved.includes(name));
+      }
+      const recent = () => recap(db.history(chat.id, true));
+      const run = (sessionId: string | null) => {
+        // Empty in a new chat. Otherwise the last session was lost, so start from what was said.
+        const context = sessionId ? "" : recent();
+        let announce = !!context;
+        return provider.run(
+          {
+            cwd: bot.cwd,
+            approve: (title, input) => approval(bot, controller.signal, title, input),
+            model: speaker.model,
+            scheduled,
+            systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
+            mcpServers,
+            // A second attempt must not ask again.
+            approveMarket: () => (market ??= askMarket()),
+            mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
+            sessionId,
+            recap: recent,
+            prompt: context ? `${context}\n\n${turn.prompt}` : turn.prompt,
           },
-          mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
-          sessionId: chat.sessionId,
-          history: () => db.history(chat.id, true).slice(0, -1),
-          prompt: turn.prompt,
-        },
-        (event) => {
-          if (controller.signal.aborted) return;
-          if (event.type === "session") {
-            db.setSession(chat.id, event.id);
-            return;
-          }
-          appendPart(turn.parts, event);
-          appendPart(batch, event);
-          pending ??= setTimeout(flush, 40);
-        },
-        controller.signal,
-      );
+          (event) => {
+            if (controller.signal.aborted) return;
+            if (event.type === "session") {
+              db.setSession(chat.id, event.id);
+              if (!announce) return;
+              announce = false;
+              event = { type: "notice", notice: "recap" };
+            }
+            appendPart(turn.parts, event);
+            appendPart(batch, event);
+            pending ??= setTimeout(flush, 40);
+          },
+          controller.signal,
+        );
+      };
+      try {
+        await run(chat.sessionId);
+      } catch (error) {
+        // Try again only if the agent did nothing yet, so no action can happen twice.
+        const lost = chat.sessionId && error instanceof SessionUnavailable;
+        if (!lost || turn.parts.length || controller.signal.aborted) throw error;
+        db.setSession(chat.id, null);
+        await run(null);
+      }
       turn.status = "done";
     } catch (error) {
       turn.status = "error";

@@ -58,6 +58,7 @@ function modelMenu(session: {
 
 function streamUpdates(emit: (event: ProviderEvent) => void) {
   const tools = new Set<string>();
+  const summaries = new Set<string>();
   return (update: SessionUpdate) => {
     if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
       emit({ type: "text", text: update.content.text });
@@ -68,6 +69,13 @@ function streamUpdates(emit: (event: ProviderEvent) => void) {
     ) {
       tools.add(update.toolCallId);
       emit({ type: "tool", name: update.title, input: update.rawInput ?? update.kind });
+    } else if (
+      update.sessionUpdate === "compaction_update" &&
+      update.status === "completed" &&
+      !summaries.has(update.compactionId)
+    ) {
+      summaries.add(update.compactionId);
+      emit({ type: "notice", notice: "summarized" });
     }
   };
 }
@@ -136,7 +144,7 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
       signal?.throwIfAborted();
       const init = await connection.agent.request("initialize", {
         protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: {},
+        clientCapabilities: { session: { compaction: {} } },
       });
       if (init.protocolVersion !== PROTOCOL_VERSION) throw new Error("Unsupported ACP version.");
       const caps = init.agentCapabilities;
@@ -196,12 +204,8 @@ export function acp(info: ProviderInfo & { command: string[] }): Provider {
         const blocks = [];
         if (!sessions?.systemPrompt) blocks.push(turn.systemPrompt);
         // Some agents cannot re-open a session after their process exits.
-        if (existing && !resume) {
-          for (const past of turn.history?.() ?? []) {
-            const reply = past.parts.map((p) => (p.type === "text" ? p.text : "")).join("");
-            blocks.push(`User: ${past.prompt}\nAssistant: ${reply}`);
-          }
-        }
+        const recap = existing && !resume && turn.recap?.();
+        if (recap) blocks.push(recap);
         blocks.push(turn.prompt);
         active = sessionId;
         clearTimeout(timer);

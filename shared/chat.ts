@@ -68,7 +68,11 @@ export function botRemoval(bots: ChatBot[], bot: ChatBot) {
   return { archived, groups };
 }
 
-export type Part = { type: "text"; text: string } | { type: "tool"; name: string; input: unknown };
+export type Part =
+  | { type: "text"; text: string }
+  | { type: "tool"; name: string; input: unknown }
+  /** What happened to the bot's memory of this chat. The transcript itself never changes. */
+  | { type: "notice"; notice: "summarized" | "recap" };
 
 export interface Turn {
   id: number;

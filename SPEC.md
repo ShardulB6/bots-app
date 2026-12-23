@@ -62,12 +62,16 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
 - The app never holds API keys. Each CLI uses its own login.
 - A bot's role and notes go into the provider's system prompt or first message.
 - Group chats can mix providers: each member runs on its own CLI.
-- The app gives every bot three tools over a small built-in MCP server (passed to
+- The app gives every bot four tools over a small built-in MCP server (passed to
   every CLI that supports MCP):
   - `bot_notes` — read or replace this bot's notes.
   - `bot_message` — send a message to another bot or group chat by name and get
     its reply.
   - `bot_schedule` — read, set, or cancel this chat's schedule.
+  - `bot_history` — search earlier messages in this chat.
+- The whole chat stays on screen, but the app never resends all of it. Claude Code and
+  Codex summarize their own sessions when they get long. If a session can't be reopened,
+  a new one starts from a short recap of recent messages. A divider marks both.
 - Stopping a turn kills that one child process (the PID we spawned).
 
 ## Out of scope (for now)

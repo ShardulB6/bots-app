@@ -62,6 +62,7 @@ it("resumes the saved session and sends the message on stdin", async () => {
       "mcp__bots__bot_notes",
       "mcp__bots__bot_message",
       "mcp__bots__bot_schedule",
+      "mcp__bots__bot_history",
       "--model",
       "test",
       "--resume",
@@ -187,4 +188,10 @@ it("asks before every action in a scheduled run, whatever the user's settings al
   child.stdout.write('{"type":"result","subtype":"success","result":"ok"}\n');
   child.emit("close", 0);
   await run;
+});
+
+it("reports when Claude summarizes the conversation", () => {
+  const emit = vi.fn();
+  claudeStream(emit).line('{"type":"system","subtype":"compact_boundary","compact_metadata":{}}');
+  expect(emit.mock.calls).toEqual([[{ type: "notice", notice: "summarized" }]]);
 });

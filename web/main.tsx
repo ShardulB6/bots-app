@@ -51,6 +51,19 @@ const ToolDetails = memo(function ToolDetails({ name, input }: { name: string; i
   );
 });
 
+const NOTICES = {
+  summarized: "Earlier messages were summarized for the bot",
+  recap: "Started a fresh session from recent messages",
+};
+
+function Notice({ notice }: { notice: keyof typeof NOTICES }) {
+  return (
+    <p className="flex items-center gap-3 text-xs text-stone-500 before:h-px before:flex-1 before:bg-stone-200 after:h-px after:flex-1 after:bg-stone-200">
+      {NOTICES[notice]}
+    </p>
+  );
+}
+
 function Messages({ bot, turns, archived = false }: { bot: Bot; turns: Turn[]; archived?: boolean }) {
   const list = useRef<HTMLDivElement>(null);
   const follow = useRef(!archived);
@@ -81,6 +94,8 @@ function Messages({ bot, turns, archived = false }: { bot: Bot; turns: Turn[]; a
               {turn.parts.map((part, i) =>
                 part.type === "text" ? (
                   <Reply key={i} text={part.text} />
+                ) : part.type === "notice" ? (
+                  <Notice key={i} notice={part.notice} />
                 ) : (
                   <ToolDetails key={i} name={part.name} input={part.input} />
                 ),

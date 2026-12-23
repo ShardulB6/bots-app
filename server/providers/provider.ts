@@ -1,7 +1,7 @@
 import type { TurnServers } from "../../shared/market.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
-import type { Part, ProviderInfo, ProviderStatus, Turn } from "../../shared/chat.ts";
+import type { Part, ProviderInfo, ProviderStatus } from "../../shared/chat.ts";
 
 export interface TurnRequest {
   cwd: string;
@@ -15,7 +15,8 @@ export interface TurnRequest {
   /** Nobody may be watching, so every action must be approved, whatever was allowed before. */
   scheduled?: boolean;
   sessionId: string | null;
-  history?: () => Turn[];
+  /** Recent messages, for agents that cannot reopen `sessionId`. */
+  recap?: () => string;
   approve?: (title: string, input: unknown) => Promise<boolean>;
 }
 
