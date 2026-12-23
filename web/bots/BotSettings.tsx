@@ -33,7 +33,7 @@ export function BotSettings({
   const speaker = groupMembers(bots, bot)[0] ?? bot;
   const path = `bots/${bot.id}`;
   const removeLabel = group ? "Delete group" : "Delete bot";
-  const { archived, groups } = botRemoval(bots, bot);
+  const { removed, groups } = botRemoval(bots, bot);
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -143,11 +143,13 @@ export function BotSettings({
         <div className="space-y-3 text-sm leading-6 wrap-anywhere text-stone-600">
           <p>
             {group
-              ? "The group’s chats will be archived. Its members will keep their own chats."
-              : "This bot’s chats will be archived and its notes kept on disk."}
+              ? "All of the group’s chats, including archived ones, will be deleted forever. Its members will keep their own chats."
+              : "All of this bot’s chats, including archived ones, will be deleted forever. Its notes and work folder stay on disk."}
           </p>
-          {archived.slice(1).map((empty) => (
-            <p key={empty.id}>{empty.name} will be archived because it will have no members left.</p>
+          {removed.slice(1).map((empty) => (
+            <p key={empty.id}>
+              {empty.name} and its chats will also be deleted, because it will have no members left.
+            </p>
           ))}
           {groups.map(({ group, lead }) => (
             <p key={group.id}>

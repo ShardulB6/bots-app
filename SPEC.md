@@ -43,9 +43,8 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
    stop button. The bot's avatar animates only while it's working.
 3. **Tabs** — open chats appear as tabs across the top and survive a reload.
 4. **Bot settings** — edit name, role, provider and model, avatar, location (project/folder),
-   and notes. Delete a bot (its chats are kept as archived).
-   The archive shows the open bot's past chats, with deleted bots' chats in a separate list,
-   and can delete a chat for good.
+   and notes. Deleting a bot deletes all its chats for good.
+   The archive shows the open bot's past chats and can delete one for good.
 5. **Providers** — which agent CLIs are installed and signed in, with their
    models. A missing or signed-out CLI says how to fix it.
 6. **Market** — a list of MCP servers. Add one (name + command or URL) and turn
@@ -90,6 +89,6 @@ when I ask for it.
 4. Group chats + `bot_message` tool.
 5. Codex adapter, then the ACP adapter, and the Providers screen.
 6. Tabs, avatars, Market page.
-7. Bot settings — edit names and roles, and delete bots or groups while keeping their chats archived.
+7. Bot settings — edit names and roles, and delete bots or groups along with their chats.
 
 Each milestone should be usable on its own before starting the next.

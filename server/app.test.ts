@@ -796,7 +796,7 @@ it("edits names and roles without changing identity, notes or the ongoing sessio
   expect(db.bots()[0].role).toBe("");
 });
 
-it("archives current and earlier chats on deletion and keeps them out of active routes after restart", async () => {
+it("deletes a bot with its current and earlier chats, leaving other bots and notes alone", async () => {
   const file = join(tempDirectory(), "archive.sqlite");
   const first = start(file);
   const bot = await first.create();
@@ -809,13 +809,25 @@ it("archives current and earlier chats on deletion and keeps them out of active 
   first.db.setSession(latest.id, "preserve");
   const recent = first.db.start(latest.id, "Latest");
   first.db.save({ ...recent, status: "done", parts: [{ type: "text", text: "Reply" }] });
-  expect(await (await first.post(path + "/remove")).json()).toEqual([]);
+  first.db.append(recent.id, [{ type: "text", text: "chunk" }]);
+  first.db.setSchedule(bot.id, { message: "Check", everyHours: 5, nextRun: Date.now() + 1e8 });
+  await first.request("bots" + path + "/notes", { notes: "Keep me" });
+  const beta = await first.create("Beta");
+  const kept = first.db.start(first.db.currentChat(beta.id)!.id, "Kept");
+  first.db.save({ ...kept, status: "done" });
+  expect(await (await first.post(path + "/remove")).json()).toMatchObject([{ id: beta.id }]);
   first.close();
-  const { db, app, post } = start(file);
-  expect(db.bots()).toEqual([]);
+  const { db, app, post, notesDir } = start(file);
+  expect(db.bots().map((b) => b.id)).toEqual([beta.id]);
+  expect(readFileSync(join(notesDir, bot.id + ".md"), "utf8")).toBe("Keep me");
+  const raw = new Database(file, { readonly: true });
+  const count = (table: string) => raw.prepare(`SELECT count(*) AS n FROM ${table}`).get();
+  for (const [table, n] of Object.entries({ bots: 1, chats: 1, turns: 1, turnChunks: 0, schedules: 0 }))
+    expect([table, count(table)]).toEqual([table, { n }]);
+  raw.close();
   expect(db.currentChat(bot.id)).toBeUndefined();
-  expect(db.history(earlier.id)[0].prompt).toBe("Earlier");
-  expect(db.history(latest.id)[0]).toMatchObject({ prompt: "Latest", parts: [{ text: "Reply" }] });
+  expect(db.history(db.currentChat(beta.id)!.id)[0].prompt).toBe("Kept");
+  expect(db.archives()).toEqual([]);
   expect((await app.request("/api/bots" + path + "/notes")).status).toBe(404);
   expect((await app.request("/api/snapshot?bot=" + bot.id)).status).toBe(404);
   for (const suffix of ["/new", "/remove", "/messages", "/settings"])
@@ -826,7 +838,7 @@ it("archives current and earlier chats on deletion and keeps them out of active 
   expect(db.history(db.currentChat(created.id)!.id)).toEqual([]);
 });
 
-it("promotes a remaining lead, archives empty groups and narrows Market access", async () => {
+it("promotes a remaining lead, deletes empty groups and narrows Market access", async () => {
   const { db, create, post, request, add, other } = start();
   const lead = await create();
   const scout = await add<ChatBot>("bots", {
@@ -841,6 +853,7 @@ it("promotes a remaining lead, archives empty groups and narrows Market access",
   const crewChat = db.currentChat(crew.id)!;
   const turn = db.start(crewChat.id, "Before");
   db.save({ ...turn, status: "done" });
+  db.save({ ...db.start(db.currentChat(lead.id)!.id, "Newest message"), status: "done" });
   db.setSession(crewChat.id, "old-lead");
   db.setSession(db.currentChat(team.id)!.id, "same-lead");
   await add("market", { draft: executorDraft("cli"), botIds: [lead.id, solo.id] });
@@ -869,6 +882,8 @@ it("promotes a remaining lead, archives empty groups and narrows Market access",
   expect(requestToScout.systemPrompt).toContain("You are Scout");
   // The new lead is not shown what the old one said.
   expect(requestToScout.prompt).toBe("After");
+  // It reuses the turn ID freed by the deleted lead, and must still count as new.
+  expect(db.allHistory(crew.id).map((turn) => turn.prompt)).toEqual(["After"]);
   expect(Object.keys(requestToScout.mcpServers!)).toEqual(["shared"]);
   await post("/" + crew.id + "/remove");
   expect(db.bots().map((b) => b.id)).toEqual([scout.id, team.id]);
@@ -1097,16 +1112,13 @@ it("recovers streamed chunks on restart and opens only archived chats in the arc
     { prompt: "question", status: "stopped", parts: [{ text: "partial" }] },
   ]);
   expect(await (await app.request("/api/archives")).json()).toMatchObject([
-    { id: chat.id, deleted: false, count: 1, prompt: "question" },
+    { id: chat.id, count: 1, prompt: "question" },
   ]);
   const current = db.currentChat(bot.id)!;
   await post("/" + bot.id + "/new");
   expect(db.currentChat(bot.id)).toEqual(current);
   db.newChat(bot.id); // Older versions could create empty archives.
-  await post("/" + bot.id + "/remove");
-  expect(await (await app.request("/api/archives")).json()).toMatchObject([
-    { id: chat.id, deleted: true },
-  ]);
+  expect(await (await app.request("/api/archives")).json()).toMatchObject([{ id: chat.id }]);
 });
 
 it("permanently deletes only archived chats, without exposing or hiding other messages", async () => {
@@ -1141,9 +1153,6 @@ it("permanently deletes only archived chats, without exposing or hiding other me
   expect(texts()).toEqual(["after deleting"]);
   expect(db.history(db.currentChat(bot.id)!.id, true)).toHaveLength(1);
 
-  await post(`/${bot.id}/remove`);
-  for (const { id } of db.archives()) expect((await remove(id)).status).toBe(204);
-  expect(db.archives()).toEqual([]);
   expect(run).not.toHaveBeenCalled();
   expect(other).not.toHaveBeenCalled();
 });

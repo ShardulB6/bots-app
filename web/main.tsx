@@ -169,9 +169,7 @@ function DeleteChat({ chat, close, deleted }: { chat: ArchiveEntry; close(): voi
   );
 }
 
-/** One bot's past chats. Deleted bots can't be opened, so theirs share a separate list. */
 function Archive({ bot, done }: { bot?: ChatBot; done: () => void }) {
-  const [fromDeleted, setFromDeleted] = useState(false);
   const [chats, setChats] = useState<ArchiveEntry[]>();
   const [selected, select] = useState<ArchiveEntry>();
   const [deleting, setDeleting] = useState<ArchiveEntry>();
@@ -194,16 +192,14 @@ function Archive({ bot, done }: { bot?: ChatBot; done: () => void }) {
       active = false;
     };
   }, [selected]);
-  const hasDeleted = chats?.some((chat) => chat.deleted);
-  const shown = chats?.filter((chat) => (fromDeleted ? chat.deleted : chat.botId === bot?.id));
+  const shown = chats?.filter((chat) => chat.botId === bot?.id);
   return (
     <main className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-center gap-3 border-b border-stone-200 px-5 py-3">
-        {(selected || fromDeleted) && (
+        {selected && (
           <button
             className="button"
             onClick={() => {
-              if (!selected) setFromDeleted(false);
               select(undefined);
               setTurns(undefined);
             }}
@@ -214,11 +210,9 @@ function Archive({ bot, done }: { bot?: ChatBot; done: () => void }) {
         <h2 className="flex-1 truncate font-semibold">
           {selected
             ? selected.name + " · Read only"
-            : fromDeleted
-              ? "Chats from deleted bots"
-              : bot
-                ? `Past chats with ${bot.name}`
-                : "Archived chats"}
+            : bot
+              ? `Past chats with ${bot.name}`
+              : "Archived chats"}
         </h2>
         {selected && (
           <button className="button" onClick={() => setDeleting(selected)}>
@@ -269,10 +263,7 @@ function Archive({ bot, done }: { bot?: ChatBot; done: () => void }) {
                     <span className="float-right text-xs text-stone-500">
                       {chat.count} {chat.count === 1 ? "turn" : "turns"}
                     </span>
-                    {fromDeleted && <strong>{chat.name}</strong>}
-                    <span className={`block truncate ${fromDeleted ? "text-sm text-stone-600" : ""}`}>
-                      {chat.prompt ?? "Empty chat"}
-                    </span>
+                    <span className="block truncate">{chat.prompt ?? "Empty chat"}</span>
                   </button>
                   <button
                     className="rounded-lg p-3 text-stone-500 hover:bg-stone-100 hover:text-red-700"
@@ -288,24 +279,12 @@ function Archive({ bot, done }: { bot?: ChatBot; done: () => void }) {
               <p className="mt-10 text-center text-stone-500">
                 {!chats
                   ? "Loading…"
-                  : fromDeleted
-                    ? "No chats from deleted bots."
-                    : bot
-                      ? `No past chats with ${bot.name} yet.`
-                      : "Open a bot to see its past chats."}
+                  : bot
+                    ? `No past chats with ${bot.name} yet.`
+                    : "Open a bot to see its past chats."}
               </p>
             )}
           </div>
-          {hasDeleted && !fromDeleted && (
-            <p className="mt-6 text-center">
-              <button
-                className="text-sm text-stone-500 underline hover:text-stone-900"
-                onClick={() => setFromDeleted(true)}
-              >
-                Chats from deleted bots
-              </button>
-            </p>
-          )}
         </div>
       )}
     </main>

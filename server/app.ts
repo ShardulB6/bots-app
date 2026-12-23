@@ -380,12 +380,12 @@ export function createApp(
     const bot = bots.find((b) => b.id === c.req.param("id"));
     if (!bot) return c.json({ error: "Bot not found." }, 404);
     const removal = botRemoval(bots, bot);
-    const busy = [...removal.archived, ...removal.groups.map((g) => g.group)].find((b) =>
+    const busy = [...removal.removed, ...removal.groups.map((g) => g.group)].find((b) =>
       running.has(b.id),
     );
     if (busy)
       return c.json({ error: `Stop the reply in ${busy.name} before deleting ${bot.name}.` }, 409);
-    db.archiveBots(removal);
+    db.removeBots(removal);
     return c.json(db.bots());
   });
 
