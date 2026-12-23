@@ -68,7 +68,7 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
   - `bot_message` — send a message to another bot or group chat by name and get
     its reply.
   - `bot_schedule` — read, set, or cancel this chat's schedule.
-  - `bot_history` — search earlier messages in this chat.
+  - `bot_history` — search earlier messages in this bot's chats, archived ones included.
 - The whole chat stays on screen, but the app never resends all of it. Claude Code and
   Codex summarize their own sessions when they get long. If a session can't be reopened,
   a new one starts from a short recap of recent messages. A divider marks both.

@@ -1158,31 +1158,40 @@ it("does not repeat a turn whose session was lost after the agent acted", async 
   expect(db.currentChat(bot.id)?.sessionId).toBeNull();
 });
 
-it("lets a bot search only its own current chat", async () => {
-  const { app, create, post, db, run } = start();
+it("lets a bot search its own chats, archived ones included, but not past a provider switch", async () => {
+  const { app, create, post, db, run, other: second } = start();
   const bot = await create();
-  const other = await create("Beta");
+  const beta = await create("Beta");
   const say = (id: string, prompt: string) => {
     const turn = db.start(db.currentChat(id)!.id, prompt);
     db.save({ ...turn, status: "done", parts: [{ type: "text", text: "ok" }] });
   };
-  say(bot.id, "database archived");
-  db.newChat(bot.id);
-  say(bot.id, "The database is Postgres");
+  say(bot.id, "The database is MySQL");
+  await post(`/${bot.id}/new`);
+  say(bot.id, "Now the database is Postgres");
   say(bot.id, "Lunch at noon");
-  say(other.id, "database secret");
-  await post(`/${bot.id}/messages`, { prompt: "which database?" });
+  say(beta.id, "database secret");
+  await post(`/${bot.id}/messages`, { prompt: "which one?" });
+  const search = async (url: string, args: object) =>
+    JSON.parse((await callTool(app, url, args, "bot_history")).result.content[0].text);
   const { mcpUrl } = run.mock.calls[0][0];
-  const call = (args: object) => callTool(app, mcpUrl, args, "bot_history");
-  const found = JSON.parse((await call({ query: "DATABASE" })).result.content[0].text);
-  expect(found).toMatchObject({ turns: [{ from: "User", message: "The database is Postgres", reply: "ok" }] });
-  expect(found.turns).toHaveLength(1);
-  const { turns } = JSON.parse((await call({})).result.content[0].text);
-  expect(turns).toHaveLength(2);
-  const older = JSON.parse((await call({ before: turns[1].turn })).result.content[0].text);
-  expect(older.turns).toEqual([turns[0]]);
+  expect((await search(mcpUrl, { query: "DATABASE" })).turns).toMatchObject([
+    { chat: "archived", from: "User", message: "The database is MySQL", reply: "ok" },
+    { chat: "current", message: "Now the database is Postgres" },
+  ]);
+  const { turns } = await search(mcpUrl, {});
+  expect(turns).toHaveLength(3);
+  expect((await search(mcpUrl, { before: turns[1].turn })).turns).toEqual([turns[0]]);
   for (const bad of [{ query: 1 }, { before: "1" }, { bot: "Beta" }])
-    expect((await call(bad)).error?.code).toBe(-32602);
+    expect((await callTool(app, mcpUrl, bad, "bot_history")).error?.code).toBe(-32602);
+  await post(`/${bot.id}/stop`);
+  await vi.waitFor(async () =>
+    expect((await post(`/${bot.id}/provider`, { provider: "other" })).status).toBe(204),
+  );
+  // The boundary must survive a new chat, which starts without one of its own.
+  await post(`/${bot.id}/new`);
+  await post(`/${bot.id}/messages`, { prompt: "which one?" });
+  expect((await search(second.mock.calls[0][0].mcpUrl, {})).turns).toEqual([]);
   await post(`/${bot.id}/stop`);
 });
 

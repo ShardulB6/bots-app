@@ -128,6 +128,24 @@ export function openDb(filename: string) {
     );
   }
 
+  function readTurns(where: string, ...values: (string | number)[]): Turn[] {
+    return db
+      .prepare<(string | number)[], Omit<Turn, "parts"> & { parts: string }>(
+        `SELECT id, prompt, sender, parts, status, error FROM turns WHERE ${where} ORDER BY id`,
+      )
+      .all(...values)
+      .map((row) => {
+        const parts: Part[] = JSON.parse(row.parts);
+        if (row.status === "running" || row.status === "stopped") {
+          for (const chunk of db
+            .prepare<[number], { parts: string }>("SELECT parts FROM turnChunks WHERE turnId=? ORDER BY id")
+            .all(row.id))
+            for (const part of JSON.parse(chunk.parts)) appendPart(parts, part);
+        }
+        return { ...row, parts, sender: row.sender ?? undefined, error: row.error ?? undefined };
+      });
+  }
+
   return {
     close: () => db.close(),
     schedule,
@@ -354,29 +372,16 @@ export function openDb(filename: string) {
             .prepare<[number], { contextAfter: number }>("SELECT contextAfter FROM chats WHERE id = ?")
             .get(chatId)!.contextAfter
         : 0;
-      return db
-        .prepare<[number, number], Omit<Turn, "parts"> & { parts: string }>(
-          "SELECT id, prompt, sender, parts, status, error FROM turns WHERE chatId = ? AND id > ? ORDER BY id",
-        )
-        .all(chatId, after)
-        .map((row) => {
-          const parts: Part[] = JSON.parse(row.parts);
-          if (row.status === "running" || row.status === "stopped") {
-            for (const chunk of db
-              .prepare<
-                [number],
-                { parts: string }
-              >("SELECT parts FROM turnChunks WHERE turnId=? ORDER BY id")
-              .all(row.id))
-              for (const part of JSON.parse(chunk.parts)) appendPart(parts, part);
-          }
-          return {
-            ...row,
-            parts,
-            sender: row.sender ?? undefined,
-            error: row.error ?? undefined,
-          };
-        });
+      return readTurns("chatId = ? AND id > ?", chatId, after);
+    },
+    /** Every chat the bot had, archived ones included, since its session was last reset for another agent. */
+    allHistory(botId: string): Turn[] {
+      return readTurns(
+        `chatId IN (SELECT id FROM chats WHERE botId = ?)
+          AND id > (SELECT max(contextAfter) FROM chats WHERE botId = ?)`,
+        botId,
+        botId,
+      );
     },
     start(chatId: number, prompt: string, sender?: string): Turn {
       const { lastInsertRowid } = db

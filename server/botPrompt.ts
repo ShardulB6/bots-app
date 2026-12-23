@@ -48,7 +48,7 @@ export const BOT_SCHEDULE_TOOL = {
 export const BOT_HISTORY_TOOL = {
   name: "bot_history",
   description:
-    "Earlier messages in this chat, including ones since summarized out of your context. Pass `query` to find messages containing all of its words, or omit it for the latest. Pass `before` with a turn number to page further back. Long messages are shortened; a narrower search shows more of each.",
+    "Earlier messages from this chat and your archived ones, including any since summarized out of your context. Pass `query` to find messages containing all of its words, or omit it for the latest. Pass `before` with a turn number to page further back. Long messages are shortened; a narrower search shows more of each.",
   inputSchema: {
     type: "object",
     properties: { query: { type: "string", maxLength: 200 }, before: { type: "integer" } },
@@ -95,6 +95,6 @@ export function botPrompt(bots: readonly Bot[], botId: string | null | undefined
   return [
     ...lines,
     "Read your notes from earlier chats with `bot_notes` when this work may build on them, and save what a later chat should know.",
-    "If you need something from earlier in this chat that you can no longer see, look it up with `bot_history` instead of guessing.",
+    "If you need something from earlier in this chat or a past one that you can no longer see, look it up with `bot_history` instead of guessing.",
   ].join(" ");
 }

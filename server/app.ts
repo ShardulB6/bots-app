@@ -582,7 +582,10 @@ export function createApp(
         return { schedule: saved ? { ...saved, nextRun: new Date(saved.nextRun).toString() } : null };
       },
       // Only what this agent was part of: a new provider must not read the old one's messages.
-      (query, before) => searchHistory(db.history(db.currentChat(bot.id)!.id, true), query, before),
+      (query, before) => {
+        const chatStart = db.history(db.currentChat(bot.id)!.id)[0].id;
+        return searchHistory(db.allHistory(bot.id), query, before, chatStart);
+      },
     );
   });
 

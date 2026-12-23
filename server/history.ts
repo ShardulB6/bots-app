@@ -43,8 +43,11 @@ export function recap(turns: Turn[]): string {
   ].join("\n\n");
 }
 
-/** The newest turns containing every word of `query`, oldest first. Fewer matches show more of each. */
-export function searchHistory(turns: Turn[], query = "", before = Infinity) {
+/**
+ * The newest turns containing every word of `query`, oldest first. Fewer matches show more of each.
+ * Turns before `chatStart` are from the bot's archived chats.
+ */
+export function searchHistory(turns: Turn[], query = "", before = Infinity, chatStart = 0) {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const matches = turns.filter((turn) => {
     if (turn.status === "running" || turn.id >= before) return false;
@@ -56,6 +59,7 @@ export function searchHistory(turns: Turn[], query = "", before = Infinity) {
   return {
     turns: shown.map((turn) => ({
       turn: turn.id,
+      chat: turn.id < chatStart ? "archived" : "current",
       from: turn.sender ?? "User",
       message: clip(turn.prompt, max, words),
       reply: clip(replyText(turn), max, words),
