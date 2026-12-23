@@ -168,6 +168,13 @@ export function createApp(
       return c.json({ error: "Archive not found." }, 404);
     return c.json(db.history(id));
   });
+  app.post("/api/archives/:id/remove", (c) => {
+    const id = Number(c.req.param("id"));
+    if (!Number.isSafeInteger(id) || !db.isArchived(id))
+      return c.json({ error: "Archive not found." }, 404);
+    db.deleteChat(id);
+    return c.body(null, 204);
+  });
   app.post("/api/approvals/:id", async (c) => {
     const body = await c.req.json<{ allow: boolean; forChat?: boolean }>().catch(() => null);
     const pending = approvals.get(c.req.param("id"));

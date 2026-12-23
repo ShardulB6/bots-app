@@ -336,6 +336,22 @@ export function openDb(filename: string) {
         )
         .get(id);
     },
+    /** Permanent. Callers must check that the chat is archived. */
+    deleteChat: db.transaction((id: number) => {
+      // Another agent's messages stay hidden even if this chat recorded where they end.
+      db.prepare(
+        `UPDATE chats SET contextAfter = (SELECT max(contextAfter) FROM chats WHERE botId = c.botId)
+        FROM (SELECT botId, (SELECT max(id) FROM chats WHERE botId = x.botId) AS newest FROM chats x WHERE id = ?) c
+        WHERE chats.id = c.newest`,
+      ).run(id);
+      db.prepare("DELETE FROM turnChunks WHERE turnId IN (SELECT id FROM turns WHERE chatId = ?)").run(id);
+      db.prepare("DELETE FROM turns WHERE chatId = ?").run(id);
+      db.prepare("DELETE FROM chats WHERE id = ?").run(id);
+      // SQLite reuses the highest IDs once they are free, and new messages must not count as hidden.
+      db.prepare(
+        "UPDATE chats SET contextAfter = min(contextAfter, coalesce((SELECT max(id) FROM turns), 0))",
+      ).run();
+    }),
     archives() {
       return db
         .prepare<[], Omit<ArchiveEntry, "deleted"> & { deleted: number }>(

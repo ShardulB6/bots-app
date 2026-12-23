@@ -44,6 +44,7 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
 3. **Tabs** — open chats appear as tabs across the top and survive a reload.
 4. **Bot settings** — edit name, role, provider and model, avatar, location (project/folder),
    and notes. Delete a bot (its chats are kept as archived).
+   The archive can delete a chat for good.
 5. **Providers** — which agent CLIs are installed and signed in, with their
    models. A missing or signed-out CLI says how to fix it.
 6. **Market** — a list of MCP servers. Add one (name + command or URL) and turn

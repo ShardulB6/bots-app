@@ -1109,6 +1109,45 @@ it("recovers streamed chunks on restart and opens only archived chats in the arc
   ]);
 });
 
+it("permanently deletes only archived chats, without exposing or hiding other messages", async () => {
+  const { app, create, post, request, db, run, other } = start();
+  const bot = await create();
+  const say = (prompt: string) => {
+    const turn = db.start(db.currentChat(bot.id)!.id, prompt);
+    db.append(turn.id, [{ type: "text", text: "partial" }]);
+    return turn.id;
+  };
+  const texts = () => db.allHistory(bot.id).map((t) => t.prompt);
+  const old = db.currentChat(bot.id)!;
+  say("for the first agent");
+  await post(`/${bot.id}/new`);
+  const switched = db.currentChat(bot.id)!;
+  say("also for the first agent");
+  await post(`/${bot.id}/provider`, { provider: "other" });
+  say("for the second agent");
+  const remove = (id: number | string) => request(`archives/${id}/remove`);
+  expect((await remove(switched.id)).status).toBe(404);
+  expect((await remove("x")).status).toBe(404);
+  await post(`/${bot.id}/new`);
+  expect(texts()).toEqual(["for the second agent"]);
+
+  // This chat held both the provider boundary and the highest turn ID.
+  expect((await remove(switched.id)).status).toBe(204);
+  expect((await remove(switched.id)).status).toBe(404);
+  expect((await app.request("/api/archives/" + switched.id)).status).toBe(404);
+  expect(await (await app.request("/api/archives")).json()).toMatchObject([{ id: old.id }]);
+  expect(texts()).toEqual([]);
+  say("after deleting");
+  expect(texts()).toEqual(["after deleting"]);
+  expect(db.history(db.currentChat(bot.id)!.id, true)).toHaveLength(1);
+
+  await post(`/${bot.id}/remove`);
+  for (const { id } of db.archives()) expect((await remove(id)).status).toBe(204);
+  expect(db.archives()).toEqual([]);
+  expect(run).not.toHaveBeenCalled();
+  expect(other).not.toHaveBeenCalled();
+});
+
 it("restarts a lost session from recent messages, and keeps the session after other errors", async () => {
   const { create, post, db, run } = start();
   const bot = await create();

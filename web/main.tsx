@@ -113,9 +113,66 @@ function Messages({ bot, turns, archived = false }: { bot: Bot; turns: Turn[]; a
   );
 }
 
+function DeleteChat({ chat, close, deleted }: { chat: ArchiveEntry; close(): void; deleted(): void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function remove() {
+    setBusy(true);
+    try {
+      await api(`archives/${chat.id}/remove`, {});
+      deleted();
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  }
+  return (
+    <dialog
+      aria-labelledby="delete-chat-title"
+      ref={(node) => {
+        if (node && !node.open) node.showModal();
+      }}
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!busy) close();
+      }}
+      className="m-auto w-[92vw] max-w-[460px] rounded-3xl p-7 text-stone-900 shadow-2xl backdrop:bg-stone-950/25"
+    >
+      <h2 id="delete-chat-title" className="dialog-title">
+        Delete this chat forever?
+      </h2>
+      <p className="mt-3 truncate text-sm text-stone-600">
+        {chat.name}: {chat.prompt}
+      </p>
+      <p className="mt-3 text-sm text-stone-600">
+        You can’t undo this, and {chat.name} can no longer look these messages up. The bot’s notes stay, and
+        its agent may keep its own session log on this computer.
+      </p>
+      {error && (
+        <p className="mt-3" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="mt-6 flex justify-end gap-3">
+        <button className="button" autoFocus disabled={busy} onClick={close}>
+          Cancel
+        </button>
+        <button
+          className="button bg-red-700! text-white enabled:hover:bg-red-800!"
+          disabled={busy}
+          onClick={remove}
+        >
+          Delete forever
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 function Archive({ done }: { done: () => void }) {
   const [chats, setChats] = useState<ArchiveEntry[]>();
   const [selected, select] = useState<ArchiveEntry>();
+  const [deleting, setDeleting] = useState<ArchiveEntry>();
   const [turns, setTurns] = useState<Turn[]>();
   const [error, setError] = useState("");
   useEffect(() => {
@@ -152,10 +209,28 @@ function Archive({ done }: { done: () => void }) {
         <h2 className="flex-1 truncate font-semibold">
           {selected ? selected.name + " · Read only" : "Archived chats"}
         </h2>
+        {selected && (
+          <button className="button" onClick={() => setDeleting(selected)}>
+            <Icon name="trash" />
+            Delete
+          </button>
+        )}
         <button className="button" onClick={done}>
           Done
         </button>
       </div>
+      {deleting && (
+        <DeleteChat
+          chat={deleting}
+          close={() => setDeleting(undefined)}
+          deleted={() => {
+            setChats((all) => all?.filter((c) => c.id !== deleting.id));
+            setDeleting(undefined);
+            select(undefined);
+            setTurns(undefined);
+          }}
+        />
+      )}
       {error ? (
         <p className="m-auto" role="alert">
           {error}
@@ -175,20 +250,29 @@ function Archive({ done }: { done: () => void }) {
           <div className="mx-auto max-w-3xl divide-y divide-stone-200">
             {chats?.length ? (
               chats.map((chat) => (
-                <button
-                  key={chat.id}
-                  className="block w-full rounded-lg p-3 text-left hover:bg-stone-100"
-                  onClick={() => select(chat)}
-                >
-                  <span className="float-right text-xs text-stone-500">
-                    {chat.count} {chat.count === 1 ? "turn" : "turns"}
-                  </span>
-                  <strong>{chat.name}</strong>
-                  {chat.deleted && <span className="ml-2 text-xs text-stone-500">Deleted</span>}
-                  <span className="block truncate text-sm text-stone-600">
-                    {chat.prompt ?? "Empty chat"}
-                  </span>
-                </button>
+                <div key={chat.id} className="flex items-center gap-1">
+                  <button
+                    className="block min-w-0 flex-1 rounded-lg p-3 text-left hover:bg-stone-100"
+                    onClick={() => select(chat)}
+                  >
+                    <span className="float-right text-xs text-stone-500">
+                      {chat.count} {chat.count === 1 ? "turn" : "turns"}
+                    </span>
+                    <strong>{chat.name}</strong>
+                    {chat.deleted && <span className="ml-2 text-xs text-stone-500">Deleted</span>}
+                    <span className="block truncate text-sm text-stone-600">
+                      {chat.prompt ?? "Empty chat"}
+                    </span>
+                  </button>
+                  <button
+                    className="rounded-lg p-3 text-stone-500 hover:bg-stone-100 hover:text-red-700"
+                    title="Delete forever"
+                    aria-label={`Delete chat with ${chat.name}: ${chat.prompt ?? "Empty chat"}`}
+                    onClick={() => setDeleting(chat)}
+                  >
+                    <Icon name="trash" />
+                  </button>
+                </div>
               ))
             ) : (
               <p className="mt-10 text-center text-stone-500">
