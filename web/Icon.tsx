@@ -5,6 +5,7 @@ const icons = {
   archive: "M3 4h18v4H3zM5 8v12h14V8M10 12h4",
   settings:
     "M3 7h5m4 0h9M3 17h9m4 0h5M8 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0Zm4 10a2 2 0 1 0 4 0 2 2 0 1 0-4 0Z",
+  trash: "M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6m4-6v6",
   close: "m6 6 12 12M6 18 18 6",
   market:
     "M4 10v10h16V10M4 4h16l2 5a3.35 3.35 0 0 1-6.67 0 3.33 3.33 0 0 1-6.66 0A3.35 3.35 0 0 1 2 9L4 4Zm6 16v-5h4v5",

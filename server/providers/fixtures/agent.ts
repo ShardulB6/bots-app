@@ -102,6 +102,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (mode === "wait") break;
       update({ sessionUpdate: "tool_call", toolCallId: "t", title: "Read", rawInput: { file: "a" } });
       chunk(" there");
+      if (params.sessionId === "existing" && mode === "resume")
+        for (const status of ["in_progress", "completed", "completed"])
+          update({ sessionUpdate: "compaction_update", compactionId: "c", status });
       reply({ stopReason: "end_turn" });
       break;
     default:

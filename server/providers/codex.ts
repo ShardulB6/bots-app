@@ -174,7 +174,10 @@ export function codexStream(
       else if (method === "item/started" || method === "item/completed") {
         if (item.type === "agentMessage")
           text(item.id, item.text.slice((messages.get(item.id) ?? "").length));
-        else tool(item);
+        else if (item.type === "contextCompaction") {
+          if (method === "item/completed") emit({ type: "notice", notice: "summarized" });
+          lastMessage = undefined;
+        } else tool(item);
       } else if (method === "error") {
         // A recoverable connection error can precede a successful turn.
         error = params.error.message;

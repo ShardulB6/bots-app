@@ -53,6 +53,8 @@ export function claudeStream(emit: (event: ProviderEvent) => void, approve?: Tur
       if (record.parent_tool_use_id) return;
       if (record.type === "system" && record.subtype === "init" && record.session_id) {
         emit({ type: "session", id: record.session_id });
+      } else if (record.type === "system" && record.subtype === "compact_boundary") {
+        emit({ type: "notice", notice: "summarized" });
       } else if (record.type === "stream_event") {
         const delta = record.event?.delta;
         if (delta?.type === "text_delta" && delta.text) {
@@ -156,6 +158,7 @@ export const claude: Provider = {
       "mcp__bots__bot_notes",
       "mcp__bots__bot_message",
       "mcp__bots__bot_schedule",
+      "mcp__bots__bot_history",
     ];
     // Saved "always allow" rules and hooks could act without asking, and so can some
     // commands and web pages by default.

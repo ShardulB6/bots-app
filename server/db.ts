@@ -128,6 +128,37 @@ export function openDb(filename: string) {
     );
   }
 
+  function deleteChats(where: "id" | "botId", value: number | string) {
+    const chats = `SELECT id FROM chats WHERE ${where} = ?`;
+    db.prepare(
+      `DELETE FROM turnChunks WHERE turnId IN (SELECT id FROM turns WHERE chatId IN (${chats}))`,
+    ).run(value);
+    db.prepare(`DELETE FROM turns WHERE chatId IN (${chats})`).run(value);
+    db.prepare(`DELETE FROM chats WHERE ${where} = ?`).run(value);
+    // SQLite reuses the highest IDs once they are free, and new messages must not count as hidden.
+    db.prepare(
+      "UPDATE chats SET contextAfter = min(contextAfter, coalesce((SELECT max(id) FROM turns), 0))",
+    ).run();
+  }
+
+  function readTurns(where: string, ...values: (string | number)[]): Turn[] {
+    return db
+      .prepare<(string | number)[], Omit<Turn, "parts"> & { parts: string }>(
+        `SELECT id, prompt, sender, parts, status, error FROM turns WHERE ${where} ORDER BY id`,
+      )
+      .all(...values)
+      .map((row) => {
+        const parts: Part[] = JSON.parse(row.parts);
+        if (row.status === "running" || row.status === "stopped") {
+          for (const chunk of db
+            .prepare<[number], { parts: string }>("SELECT parts FROM turnChunks WHERE turnId=? ORDER BY id")
+            .all(row.id))
+            for (const part of JSON.parse(chunk.parts)) appendPart(parts, part);
+        }
+        return { ...row, parts, sender: row.sender ?? undefined, error: row.error ?? undefined };
+      });
+  }
+
   return {
     close: () => db.close(),
     schedule,
@@ -269,10 +300,9 @@ export function openDb(filename: string) {
       );
       if (previousLead !== bot.members?.[0]) resetSession(bot.id);
     }),
-    archiveBots: db.transaction(({ archived, groups }: ReturnType<typeof botRemoval>) => {
-      // Retain the bot records and every chat, including their saved CLI session IDs.
-      const removed = new Set(archived.map((bot) => bot.id));
-      for (const id of removed) db.prepare("UPDATE bots SET archived = 1 WHERE id = ?").run(id);
+    /** Permanent. Deletes the bots with all their chats. Notes and work folders stay on disk. */
+    removeBots: db.transaction(({ removed: bots, groups }: ReturnType<typeof botRemoval>) => {
+      const removed = new Set(bots.map((bot) => bot.id));
       for (const { group, members, lead } of groups) {
         db.prepare("UPDATE bots SET members = ?, provider = ?, model = ? WHERE id = ?").run(
           JSON.stringify(members),
@@ -287,6 +317,11 @@ export function openDb(filename: string) {
         const botIds = server.botIds.filter((id) => !removed.has(id));
         // An empty selection must never turn into access for all bots.
         saveServer({ ...server, botIds, enabled: server.enabled && botIds.length > 0 });
+      }
+      for (const id of removed) {
+        deleteChats("botId", id);
+        db.prepare("DELETE FROM schedules WHERE botId = ?").run(id);
+        db.prepare("DELETE FROM bots WHERE id = ?").run(id);
       }
     }),
     setAvatar(id: string, avatar: string | null) {
@@ -310,28 +345,37 @@ export function openDb(filename: string) {
     hasTurns(id: number) {
       return !!db.prepare("SELECT 1 FROM turns WHERE chatId=? LIMIT 1").get(id);
     },
-    isArchived(id: number) {
+    /** Chat IDs are reused after a bot is deleted, so callers must also name the bot. */
+    isArchived(id: number, botId: string) {
       return !!db
         .prepare(
-          `SELECT 1 FROM chats c JOIN bots b ON b.id=c.botId
-        WHERE c.id=? AND (b.archived=1 OR EXISTS(SELECT 1 FROM chats WHERE botId=b.id AND id>c.id))`,
+          "SELECT 1 FROM chats c WHERE id = ? AND botId = ? AND EXISTS (SELECT 1 FROM chats WHERE botId = c.botId AND id > c.id)",
         )
-        .get(id);
+        .get(id, botId);
     },
+    /** Permanent. Callers must check that the chat is archived. */
+    deleteChat: db.transaction((id: number) => {
+      // Another agent's messages stay hidden even if this chat recorded where they end.
+      db.prepare(
+        `UPDATE chats SET contextAfter = (SELECT max(contextAfter) FROM chats WHERE botId = c.botId)
+        FROM (SELECT botId, (SELECT max(id) FROM chats WHERE botId = x.botId) AS newest FROM chats x WHERE id = ?) c
+        WHERE chats.id = c.newest`,
+      ).run(id);
+      deleteChats("id", id);
+    }),
     archives() {
       return db
-        .prepare<[], Omit<ArchiveEntry, "deleted"> & { deleted: number }>(
+        .prepare<[], ArchiveEntry>(
           `
-        SELECT c.id,b.id AS botId,b.name,b.avatar,b.archived AS deleted,
+        SELECT c.id,b.id AS botId,b.name,b.avatar,
           (SELECT prompt FROM turns WHERE chatId=c.id ORDER BY id LIMIT 1) AS prompt,
           (SELECT count(*) FROM turns WHERE chatId=c.id) AS count
         FROM chats c JOIN bots b ON b.id=c.botId
-        WHERE (b.archived=1 OR c.id < (SELECT max(id) FROM chats WHERE botId=b.id))
+        WHERE c.id < (SELECT max(id) FROM chats WHERE botId=b.id)
           AND EXISTS (SELECT 1 FROM turns WHERE chatId=c.id)
         ORDER BY c.id DESC`,
         )
-        .all()
-        .map((row) => ({ ...row, deleted: !!row.deleted }));
+        .all();
     },
     newChat,
     currentChat(botId: string) {
@@ -354,29 +398,16 @@ export function openDb(filename: string) {
             .prepare<[number], { contextAfter: number }>("SELECT contextAfter FROM chats WHERE id = ?")
             .get(chatId)!.contextAfter
         : 0;
-      return db
-        .prepare<[number, number], Omit<Turn, "parts"> & { parts: string }>(
-          "SELECT id, prompt, sender, parts, status, error FROM turns WHERE chatId = ? AND id > ? ORDER BY id",
-        )
-        .all(chatId, after)
-        .map((row) => {
-          const parts: Part[] = JSON.parse(row.parts);
-          if (row.status === "running" || row.status === "stopped") {
-            for (const chunk of db
-              .prepare<
-                [number],
-                { parts: string }
-              >("SELECT parts FROM turnChunks WHERE turnId=? ORDER BY id")
-              .all(row.id))
-              for (const part of JSON.parse(chunk.parts)) appendPart(parts, part);
-          }
-          return {
-            ...row,
-            parts,
-            sender: row.sender ?? undefined,
-            error: row.error ?? undefined,
-          };
-        });
+      return readTurns("chatId = ? AND id > ?", chatId, after);
+    },
+    /** Every chat the bot had, archived ones included, since its session was last reset for another agent. */
+    allHistory(botId: string): Turn[] {
+      return readTurns(
+        `chatId IN (SELECT id FROM chats WHERE botId = ?)
+          AND id > (SELECT max(contextAfter) FROM chats WHERE botId = ?)`,
+        botId,
+        botId,
+      );
     },
     start(chatId: number, prompt: string, sender?: string): Turn {
       const { lastInsertRowid } = db

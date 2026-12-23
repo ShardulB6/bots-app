@@ -58,7 +58,9 @@ it.each(["load", "resume"])("uses ACP session/%s and skips replayed messages", a
     { type: "text", text: "Hello" },
     { type: "tool", name: "Read", input: { file: "a" } },
     { type: "text", text: " there" },
+    ...(mode === "resume" ? [{ type: "notice", notice: "summarized" }] : []),
   ]);
+  expect(calls()[0].params.clientCapabilities).toEqual({ session: { compaction: {} } });
 });
 
 it("supports older model menus, stdio MCP and agents without saved sessions", async () => {
@@ -68,9 +70,7 @@ it("supports older model menus, stdio MCP and agents without saved sessions", as
     {
       ...request,
       model: "basic",
-      history: () => [
-        { id: 1, prompt: "earlier", parts: [{ type: "text", text: "reply" }], status: "done" },
-      ],
+      recap: () => "User: earlier\nYou: reply",
     },
     () => {},
     new AbortController().signal,

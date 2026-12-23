@@ -43,7 +43,8 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
    stop button. The bot's avatar animates only while it's working.
 3. **Tabs** — open chats appear as tabs across the top and survive a reload.
 4. **Bot settings** — edit name, role, provider and model, avatar, location (project/folder),
-   and notes. Delete a bot (its chats are kept as archived).
+   and notes. Deleting a bot deletes all its chats for good.
+   The archive shows the open bot's past chats and can delete one for good.
 5. **Providers** — which agent CLIs are installed and signed in, with their
    models. A missing or signed-out CLI says how to fix it.
 6. **Market** — a list of MCP servers. Add one (name + command or URL) and turn
@@ -62,12 +63,16 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
 - The app never holds API keys. Each CLI uses its own login.
 - A bot's role and notes go into the provider's system prompt or first message.
 - Group chats can mix providers: each member runs on its own CLI.
-- The app gives every bot three tools over a small built-in MCP server (passed to
+- The app gives every bot four tools over a small built-in MCP server (passed to
   every CLI that supports MCP):
   - `bot_notes` — read or replace this bot's notes.
   - `bot_message` — send a message to another bot or group chat by name and get
     its reply.
   - `bot_schedule` — read, set, or cancel this chat's schedule.
+  - `bot_history` — search earlier messages in this bot's chats, archived ones included.
+- The whole chat stays on screen, but the app never resends all of it. Claude Code and
+  Codex summarize their own sessions when they get long. If a session can't be reopened,
+  a new one starts from a short recap of recent messages. A divider marks both.
 - Stopping a turn kills that one child process (the PID we spawned).
 
 ## Out of scope (for now)
@@ -84,6 +89,6 @@ when I ask for it.
 4. Group chats + `bot_message` tool.
 5. Codex adapter, then the ACP adapter, and the Providers screen.
 6. Tabs, avatars, Market page.
-7. Bot settings — edit names and roles, and delete bots or groups while keeping their chats archived.
+7. Bot settings — edit names and roles, and delete bots or groups along with their chats.
 
 Each milestone should be usable on its own before starting the next.

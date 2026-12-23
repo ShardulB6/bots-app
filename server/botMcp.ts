@@ -1,6 +1,6 @@
 import { streamSSE } from "hono/streaming";
 import type { Context } from "hono";
-import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL, BOT_SCHEDULE_TOOL } from "./botPrompt.ts";
+import { BOT_HISTORY_TOOL, BOT_MESSAGE_TOOL, BOT_NOTES_TOOL, BOT_SCHEDULE_TOOL } from "./botPrompt.ts";
 import type { botNotes } from "./notes.ts";
 
 export type McpRequest = {
@@ -18,6 +18,7 @@ export async function botMcp(
   notes: ReturnType<typeof botNotes>,
   send: (bot: string, message: string, signal: AbortSignal) => Promise<{ bot: string; reply: string }>,
   schedule: (args: Record<string, unknown>, signal: AbortSignal) => Promise<object>,
+  history: (query?: string, before?: number) => object,
 ) {
   if (message?.jsonrpc !== "2.0" || typeof message.method !== "string") {
     return c.json(
@@ -70,7 +71,7 @@ export async function botMcp(
     case "ping":
       return reply({});
     case "tools/list":
-      return reply({ tools: [BOT_NOTES_TOOL, BOT_MESSAGE_TOOL, BOT_SCHEDULE_TOOL] });
+      return reply({ tools: [BOT_NOTES_TOOL, BOT_MESSAGE_TOOL, BOT_SCHEDULE_TOOL, BOT_HISTORY_TOOL] });
     case "tools/call": {
       const args = params?.arguments === undefined ? {} : params.arguments;
       if (!args || typeof args !== "object" || Array.isArray(args)) {
@@ -96,6 +97,16 @@ export async function botMcp(
           if (Object.keys(args).some((key) => !allowed.includes(key)))
             return fail(-32602, "Expected message with everyHours or dailyAt, or cancel.");
           return await slow((signal) => schedule(args, signal));
+        }
+        if (params?.name === BOT_HISTORY_TOOL.name) {
+          const { query, before, ...rest } = args;
+          if (
+            Object.keys(rest).length ||
+            (query !== undefined && typeof query !== "string") ||
+            (before !== undefined && !Number.isSafeInteger(before))
+          )
+            return fail(-32602, "Expected an optional query and an optional turn number in before.");
+          return result(history(query, before as number | undefined));
         }
         if (params?.name !== BOT_NOTES_TOOL.name) return fail(-32602, "Unknown tool");
         if (

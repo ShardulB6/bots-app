@@ -21,7 +21,6 @@ const turn: TurnRequest = {
     local: { type: "stdio", command: "node", args: ["a b"], env: { MODE: "test" } },
   },
   prompt: "--hello",
-  history: () => [],
 };
 
 // Plays Codex's side of one turn.
@@ -292,4 +291,16 @@ it("checks the CLI login and lists only visible models", async () => {
     }),
   );
   expect(await codex.check()).toMatchObject({ state: "ready", models: ["shown"] });
+});
+
+it("reports once when Codex summarizes the thread", async () => {
+  const run = start({ sessionId: "id" });
+  run.say({ id: "thread", result: { thread: { id: "id" } } });
+  await run.until({ id: "turn" });
+  const item = { type: "contextCompaction", id: "c" };
+  for (const method of ["item/started", "item/completed"])
+    run.say({ method, params: { threadId: "id", item } });
+  run.say({ method: "item/completed", params: { threadId: "sub-agent", item } });
+  await run.finish();
+  expect(run.events.slice(1)).toEqual([{ type: "notice", notice: "summarized" }]);
 });

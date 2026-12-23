@@ -22,6 +22,7 @@ import { BOT_SPRITES } from "../web/bots/sprites.ts";
 import { botMcp, type McpRequest } from "./botMcp.ts";
 import { botPrompt } from "./botPrompt.ts";
 import type { openDb } from "./db.ts";
+import { recap, searchHistory } from "./history.ts";
 import { botNotes, InvalidNotes } from "./notes.ts";
 import { nextRun, parseSchedule } from "./schedules.ts";
 import { acp } from "./providers/acp.ts";
@@ -163,9 +164,17 @@ export function createApp(
   app.get("/api/archives", (c) => c.json(db.archives()));
   app.get("/api/archives/:id", (c) => {
     const id = Number(c.req.param("id"));
-    if (!Number.isSafeInteger(id) || !db.isArchived(id))
+    if (!Number.isSafeInteger(id) || !db.isArchived(id, c.req.query("bot") ?? ""))
       return c.json({ error: "Archive not found." }, 404);
     return c.json(db.history(id));
+  });
+  app.post("/api/archives/:id/remove", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const id = Number(c.req.param("id"));
+    if (!Number.isSafeInteger(id) || !db.isArchived(id, String(body?.botId)))
+      return c.json({ error: "Archive not found." }, 404);
+    db.deleteChat(id);
+    return c.body(null, 204);
   });
   app.post("/api/approvals/:id", async (c) => {
     const body = await c.req.json<{ allow: boolean; forChat?: boolean }>().catch(() => null);
@@ -367,17 +376,26 @@ export function createApp(
     return c.json(updated);
   });
 
-  app.post("/api/bots/:id/remove", (c) => {
+  app.post("/api/bots/:id/remove", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
     const bots = db.bots();
     const bot = bots.find((b) => b.id === c.req.param("id"));
     if (!bot) return c.json({ error: "Bot not found." }, 404);
     const removal = botRemoval(bots, bot);
-    const busy = [...removal.archived, ...removal.groups.map((g) => g.group)].find((b) =>
+    const busy = [...removal.removed, ...removal.groups.map((g) => g.group)].find((b) =>
       running.has(b.id),
     );
     if (busy)
       return c.json({ error: `Stop the reply in ${busy.name} before deleting ${bot.name}.` }, 409);
-    db.archiveBots(removal);
+    // Groups can change while the dialog is open. Never delete one it did not mention.
+    const confirmed = Array.isArray(body?.groups) ? body.groups : [];
+    const unseen = removal.removed.find((b) => b !== bot && !confirmed.includes(b.id));
+    if (unseen)
+      return c.json(
+        { error: `This would now also delete ${unseen.name}. Cancel, then try again to confirm.` },
+        409,
+      );
+    db.removeBots(removal);
     return c.json(db.bots());
   });
 
@@ -580,6 +598,11 @@ export function createApp(
         const saved = db.schedule(bot.id);
         return { schedule: saved ? { ...saved, nextRun: new Date(saved.nextRun).toString() } : null };
       },
+      // Only what this agent was part of: a new provider must not read the old one's messages.
+      (query, before) => {
+        const chatStart = db.history(db.currentChat(bot.id)!.id)[0].id;
+        return searchHistory(db.allHistory(bot.id), query, before, chatStart);
+      },
     );
   });
 
@@ -709,45 +732,80 @@ export function createApp(
       if (scheduled && actsWithoutAsking(speaker)) throw new Error(NEEDS_ASKING);
       const servers = db.servers();
       const mcpServers = serversFor(servers, bot.id, speaker.id);
-      await provider.run(
-        {
-          cwd: bot.cwd,
-          approve: (title, input) => approval(bot, controller.signal, title, input),
-          model: speaker.model,
-          scheduled,
-          systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
-          mcpServers,
-          approveMarket: async () => {
-            const saved = db.approvedServers(chat.id);
-            const names = Object.keys(mcpServers);
-            const requested = names.filter((name) => !saved.includes(name));
-            if (!requested.length) return names;
-            const allow = await approval(
-              bot,
-              controller.signal,
-              "all tools on these Market servers",
-              requested,
-              () => db.approveServers(chat.id, servers.filter((s) => requested.includes(s.name))),
-            );
-            return allow ? names : names.filter((name) => saved.includes(name));
-          },
-          mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
-          sessionId: chat.sessionId,
-          history: () => db.history(chat.id, true).slice(0, -1),
-          prompt: turn.prompt,
-        },
-        (event) => {
-          if (controller.signal.aborted) return;
-          if (event.type === "session") {
-            db.setSession(chat.id, event.id);
-            return;
-          }
-          appendPart(turn.parts, event);
-          appendPart(batch, event);
+      let market: Promise<string[]> | undefined;
+      async function askMarket() {
+        const saved = db.approvedServers(chat.id);
+        const names = Object.keys(mcpServers);
+        const requested = names.filter((name) => !saved.includes(name));
+        if (!requested.length) return names;
+        const allow = await approval(
+          bot,
+          controller.signal,
+          "all tools on these Market servers",
+          requested,
+          () => db.approveServers(chat.id, servers.filter((s) => requested.includes(s.name))),
+        );
+        return allow ? names : names.filter((name) => saved.includes(name));
+      }
+      const recent = () => recap(db.history(chat.id, true));
+      let opened = false;
+      const run = async (sessionId: string | null) => {
+        // Empty in a new chat. Otherwise the last session was lost, so start from what was said.
+        const context = sessionId ? "" : recent();
+        // Keep a session that needs the recap only once the agent answers. Otherwise a failure here
+        // would leave a session that never got it.
+        let waiting = !!context;
+        let fresh = "";
+        const answered = () => {
+          if (!waiting || !fresh) return;
+          waiting = false;
+          db.setSession(chat.id, fresh);
+          add({ type: "notice", notice: "recap" });
+        };
+        const add = (part: Part) => {
+          appendPart(turn.parts, part);
+          appendPart(batch, part);
           pending ??= setTimeout(flush, 40);
-        },
-        controller.signal,
-      );
+        };
+        await provider.run(
+          {
+            cwd: bot.cwd,
+            approve: (title, input) => approval(bot, controller.signal, title, input),
+            model: speaker.model,
+            scheduled,
+            systemPrompt: notes ? `${identity}\n\n## Your saved notes\n${notes}` : identity,
+            mcpServers,
+            // A second attempt must not ask again.
+            approveMarket: () => (market ??= askMarket()),
+            mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
+            sessionId,
+            recap: recent,
+            prompt: context ? `${context}\n\n${turn.prompt}` : turn.prompt,
+          },
+          (event) => {
+            if (controller.signal.aborted) return;
+            if (event.type === "session") {
+              opened = true;
+              if (waiting) fresh = event.id;
+              else db.setSession(chat.id, event.id);
+              return;
+            }
+            answered();
+            add(event);
+          },
+          controller.signal,
+        );
+        if (!controller.signal.aborted) answered();
+      };
+      try {
+        await run(chat.sessionId);
+      } catch (error) {
+        // Try again only if the agent did nothing yet, so no action can happen twice.
+        const lost = chat.sessionId && error instanceof SessionUnavailable;
+        if (!lost || opened || turn.parts.length || controller.signal.aborted) throw error;
+        db.setSession(chat.id, null);
+        await run(null);
+      }
       turn.status = "done";
     } catch (error) {
       turn.status = "error";

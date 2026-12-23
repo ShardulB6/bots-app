@@ -15,7 +15,7 @@ import {
   type Snapshot,
 } from "../shared/chat.ts";
 import { createApp } from "./app.ts";
-import { BOT_MESSAGE_TOOL, BOT_NOTES_TOOL, BOT_SCHEDULE_TOOL } from "./botPrompt.ts";
+import { BOT_HISTORY_TOOL, BOT_MESSAGE_TOOL, BOT_NOTES_TOOL, BOT_SCHEDULE_TOOL } from "./botPrompt.ts";
 import { openDb } from "./db.ts";
 import { nextRun } from "./schedules.ts";
 import { fake } from "./providers/fake.ts";
@@ -432,7 +432,7 @@ it("exposes the bot tools to the active turn and refreshes notes on resume", asy
   });
   expect((await rpc("notifications/initialized", {}, null)).status).toBe(202);
   expect(await (await rpc("tools/list")).json()).toMatchObject({
-    result: { tools: [BOT_NOTES_TOOL, BOT_MESSAGE_TOOL, BOT_SCHEDULE_TOOL] },
+    result: { tools: [BOT_NOTES_TOOL, BOT_MESSAGE_TOOL, BOT_SCHEDULE_TOOL, BOT_HISTORY_TOOL] },
   });
   const response = (notes: string) => ({
     result: { content: [{ type: "text", text: JSON.stringify({ bot: bot.name, notes }) }] },
@@ -667,7 +667,8 @@ it("switches a lead and its groups together without passing old session IDs to a
   await post("/" + group.id + "/messages", { prompt: "Hello" });
   expect(other.mock.calls[0][0]).toMatchObject({ model: "test2", sessionId: null });
   expect(db.history(chatId)).toHaveLength(2);
-  expect(other.mock.calls[0][0].history?.()).toEqual([]);
+  expect(other.mock.calls[0][0]).toMatchObject({ prompt: "Hello" });
+  expect(other.mock.calls[0][0].recap?.()).toBe("");
   expect((await post(change, { provider: "fake" })).status).toBe(409);
   await post("/" + group.id + "/stop");
 });
@@ -795,7 +796,7 @@ it("edits names and roles without changing identity, notes or the ongoing sessio
   expect(db.bots()[0].role).toBe("");
 });
 
-it("archives current and earlier chats on deletion and keeps them out of active routes after restart", async () => {
+it("deletes a bot with its current and earlier chats, leaving other bots and notes alone", async () => {
   const file = join(tempDirectory(), "archive.sqlite");
   const first = start(file);
   const bot = await first.create();
@@ -808,13 +809,25 @@ it("archives current and earlier chats on deletion and keeps them out of active 
   first.db.setSession(latest.id, "preserve");
   const recent = first.db.start(latest.id, "Latest");
   first.db.save({ ...recent, status: "done", parts: [{ type: "text", text: "Reply" }] });
-  expect(await (await first.post(path + "/remove")).json()).toEqual([]);
+  first.db.append(recent.id, [{ type: "text", text: "chunk" }]);
+  first.db.setSchedule(bot.id, { message: "Check", everyHours: 5, nextRun: Date.now() + 1e8 });
+  await first.request("bots" + path + "/notes", { notes: "Keep me" });
+  const beta = await first.create("Beta");
+  const kept = first.db.start(first.db.currentChat(beta.id)!.id, "Kept");
+  first.db.save({ ...kept, status: "done" });
+  expect(await (await first.post(path + "/remove")).json()).toMatchObject([{ id: beta.id }]);
   first.close();
-  const { db, app, post } = start(file);
-  expect(db.bots()).toEqual([]);
+  const { db, app, post, notesDir } = start(file);
+  expect(db.bots().map((b) => b.id)).toEqual([beta.id]);
+  expect(readFileSync(join(notesDir, bot.id + ".md"), "utf8")).toBe("Keep me");
+  const raw = new Database(file, { readonly: true });
+  const count = (table: string) => raw.prepare(`SELECT count(*) AS n FROM ${table}`).get();
+  for (const [table, n] of Object.entries({ bots: 1, chats: 1, turns: 1, turnChunks: 0, schedules: 0 }))
+    expect([table, count(table)]).toEqual([table, { n }]);
+  raw.close();
   expect(db.currentChat(bot.id)).toBeUndefined();
-  expect(db.history(earlier.id)[0].prompt).toBe("Earlier");
-  expect(db.history(latest.id)[0]).toMatchObject({ prompt: "Latest", parts: [{ text: "Reply" }] });
+  expect(db.history(db.currentChat(beta.id)!.id)[0].prompt).toBe("Kept");
+  expect(db.archives()).toEqual([]);
   expect((await app.request("/api/bots" + path + "/notes")).status).toBe(404);
   expect((await app.request("/api/snapshot?bot=" + bot.id)).status).toBe(404);
   for (const suffix of ["/new", "/remove", "/messages", "/settings"])
@@ -825,7 +838,7 @@ it("archives current and earlier chats on deletion and keeps them out of active 
   expect(db.history(db.currentChat(created.id)!.id)).toEqual([]);
 });
 
-it("promotes a remaining lead, archives empty groups and narrows Market access", async () => {
+it("promotes a remaining lead, deletes empty groups and narrows Market access", async () => {
   const { db, create, post, request, add, other } = start();
   const lead = await create();
   const scout = await add<ChatBot>("bots", {
@@ -840,6 +853,7 @@ it("promotes a remaining lead, archives empty groups and narrows Market access",
   const crewChat = db.currentChat(crew.id)!;
   const turn = db.start(crewChat.id, "Before");
   db.save({ ...turn, status: "done" });
+  db.save({ ...db.start(db.currentChat(lead.id)!.id, "Newest message"), status: "done" });
   db.setSession(crewChat.id, "old-lead");
   db.setSession(db.currentChat(team.id)!.id, "same-lead");
   await add("market", { draft: executorDraft("cli"), botIds: [lead.id, solo.id] });
@@ -847,7 +861,12 @@ it("promotes a remaining lead, archives empty groups and narrows Market access",
     draft: { ...executorDraft("cli"), name: "shared" },
     botIds: [crew.id, lead.id],
   });
-  await post("/" + lead.id + "/remove");
+  // The dialog must have named every group that goes too.
+  const before = db.bots();
+  const refused = await post("/" + lead.id + "/remove", { groups: [crew.id] });
+  expect([refused.status, (await refused.json()).error]).toEqual([409, expect.stringContaining("Solo")]);
+  expect(db.bots()).toEqual(before);
+  await post("/" + lead.id + "/remove", { groups: [solo.id] });
   expect(db.bots()).toEqual([
     scout,
     { ...crew, members: [scout.id], provider: "other", model: "small" },
@@ -866,7 +885,10 @@ it("promotes a remaining lead, archives empty groups and narrows Market access",
   await post("/" + crew.id + "/messages", { prompt: "After" });
   const [requestToScout] = other.mock.calls[0];
   expect(requestToScout.systemPrompt).toContain("You are Scout");
-  expect(requestToScout.history?.()).toEqual([]);
+  // The new lead is not shown what the old one said.
+  expect(requestToScout.prompt).toBe("After");
+  // It reuses the turn ID freed by the deleted lead, and must still count as new.
+  expect(db.allHistory(crew.id).map((turn) => turn.prompt)).toEqual(["After"]);
   expect(Object.keys(requestToScout.mcpServers!)).toEqual(["shared"]);
   await post("/" + crew.id + "/remove");
   expect(db.bots().map((b) => b.id)).toEqual([scout.id, team.id]);
@@ -884,7 +906,24 @@ it("refuses deletion while a bot or affected group is replying", async () => {
     await post("/" + id + "/stop");
     await vi.waitFor(() => expect(db.history(db.currentChat(id)!.id)[0].status).toBe("stopped"));
   }
-  expect((await post("/" + bot.id + "/remove")).status).toBe(200);
+  expect((await post("/" + bot.id + "/remove", { groups: [group.id] })).status).toBe(200);
+});
+
+it("does not open or delete another bot's archive when its chat ID is reused", async () => {
+  const { app, create, post, request, db } = start();
+  const say = (id: string) =>
+    db.save({ ...db.start(db.currentChat(id)!.id, "Private"), status: "done" });
+  const old = await create();
+  const { id } = db.currentChat(old.id)!;
+  await post(`/${old.id}/remove`);
+  const beta = await create("Beta");
+  expect(db.currentChat(beta.id)!.id).toBe(id);
+  say(beta.id);
+  await post(`/${beta.id}/new`);
+  expect((await app.request(`/api/archives/${id}?bot=${old.id}`)).status).toBe(404);
+  expect((await request(`archives/${id}/remove`, { botId: old.id })).status).toBe(404);
+  expect((await request(`archives/${id}/remove`)).status).toBe(404);
+  expect(db.archives()).toMatchObject([{ id, botId: beta.id }]);
 });
 
 it("gives new unfiled bots separate folders in app storage and keeps them across restarts", async () => {
@@ -1088,39 +1127,178 @@ it("recovers streamed chunks on restart and opens only archived chats in the arc
   for (const text of ["part", "ial"]) first.db.append(turn.id, [{ type: "text", text }]);
   first.close();
   const { app, post, db } = start(file);
-  const path = "/api/archives/" + chat.id;
+  const path = `/api/archives/${chat.id}?bot=${bot.id}`;
   expect((await app.request(path)).status).toBe(404);
   await post("/" + bot.id + "/new");
   expect(await (await app.request(path)).json()).toMatchObject([
     { prompt: "question", status: "stopped", parts: [{ text: "partial" }] },
   ]);
   expect(await (await app.request("/api/archives")).json()).toMatchObject([
-    { id: chat.id, deleted: false, count: 1, prompt: "question" },
+    { id: chat.id, count: 1, prompt: "question" },
   ]);
   const current = db.currentChat(bot.id)!;
   await post("/" + bot.id + "/new");
   expect(db.currentChat(bot.id)).toEqual(current);
   db.newChat(bot.id); // Older versions could create empty archives.
-  await post("/" + bot.id + "/remove");
-  expect(await (await app.request("/api/archives")).json()).toMatchObject([
-    { id: chat.id, deleted: true },
-  ]);
+  expect(await (await app.request("/api/archives")).json()).toMatchObject([{ id: chat.id }]);
 });
 
-it("clears an unavailable session without replaying failed prompts or forgetting sessions on transient errors", async () => {
+it("permanently deletes only archived chats, without exposing or hiding other messages", async () => {
+  const { app, create, post, request, db, run, other } = start();
+  const bot = await create();
+  const say = (prompt: string) => {
+    const turn = db.start(db.currentChat(bot.id)!.id, prompt);
+    db.append(turn.id, [{ type: "text", text: "partial" }]);
+    return turn.id;
+  };
+  const texts = () => db.allHistory(bot.id).map((t) => t.prompt);
+  const old = db.currentChat(bot.id)!;
+  say("for the first agent");
+  await post(`/${bot.id}/new`);
+  const switched = db.currentChat(bot.id)!;
+  say("also for the first agent");
+  await post(`/${bot.id}/provider`, { provider: "other" });
+  say("for the second agent");
+  const remove = (id: number | string) => request(`archives/${id}/remove`, { botId: bot.id });
+  expect((await remove(switched.id)).status).toBe(404);
+  expect((await remove("x")).status).toBe(404);
+  await post(`/${bot.id}/new`);
+  expect(texts()).toEqual(["for the second agent"]);
+
+  // This chat held both the provider boundary and the highest turn ID.
+  expect((await remove(switched.id)).status).toBe(204);
+  expect((await remove(switched.id)).status).toBe(404);
+  expect((await app.request(`/api/archives/${switched.id}?bot=${bot.id}`)).status).toBe(404);
+  expect(await (await app.request("/api/archives")).json()).toMatchObject([{ id: old.id }]);
+  expect(texts()).toEqual([]);
+  say("after deleting");
+  expect(texts()).toEqual(["after deleting"]);
+  expect(db.history(db.currentChat(bot.id)!.id, true)).toHaveLength(1);
+
+  expect(run).not.toHaveBeenCalled();
+  expect(other).not.toHaveBeenCalled();
+});
+
+it("restarts a lost session from recent messages, and keeps the session after other errors", async () => {
   const { create, post, db, run } = start();
   const bot = await create();
   const chat = db.currentChat(bot.id)!;
   db.setSession(chat.id, "saved");
-  run
-    .mockRejectedValueOnce(new Error("offline"))
-    .mockRejectedValueOnce(new SessionUnavailable("expired"));
-  for (const expected of ["saved", null]) {
-    await post("/" + bot.id + "/messages", { prompt: "go" });
-    expect(db.currentChat(bot.id)?.sessionId).toBe(expected);
-  }
-  expect(run).toHaveBeenCalledTimes(2);
-  expect(db.history(chat.id)[1].error).toContain("fresh session");
+  const past = db.start(chat.id, "Use Postgres");
+  db.save({ ...past, status: "done", parts: [{ type: "text", text: "Noted" }] });
+  const last = () => db.history(chat.id).at(-1)!;
+  const send = async (prompt: string) => {
+    await post("/" + bot.id + "/messages", { prompt });
+    await vi.waitFor(() => expect(last().status).not.toBe("running"), 5000);
+  };
+  run.mockRejectedValueOnce(new Error("offline"));
+  await send("failed");
+  expect(db.currentChat(bot.id)?.sessionId).toBe("saved");
+
+  run.mockRejectedValueOnce(new SessionUnavailable("expired"));
+  await send("Which database?");
+  expect(run.mock.calls[1][0]).toMatchObject({ sessionId: "saved", prompt: "Which database?" });
+  const { sessionId, prompt } = run.mock.calls[2][0];
+  expect(sessionId).toBeNull();
+  expect(prompt).toMatch(/User: Use Postgres\nYou: Noted\n\nNew message:\n\nWhich database\?$/);
+  expect(prompt).not.toContain("failed");
+  expect(last()).toMatchObject({ prompt: "Which database?", status: "done" });
+  expect(last().parts[0]).toEqual({ type: "notice", notice: "recap" });
+
+  await send("Thanks");
+  expect(run.mock.calls[3][0]).toMatchObject({
+    sessionId: db.currentChat(bot.id)!.sessionId,
+    prompt: "Thanks",
+  });
+  expect(last().parts[0].type).toBe("text");
+});
+
+it("sends the recap again if the fresh session fails before the agent answers", async () => {
+  const { create, post, db, run } = start();
+  const bot = await create();
+  const chat = db.currentChat(bot.id)!;
+  db.setSession(chat.id, "saved");
+  db.save({ ...db.start(chat.id, "Use Postgres"), status: "done" });
+  const last = () => db.history(chat.id).at(-1)!;
+  run.mockRejectedValueOnce(new SessionUnavailable("expired"));
+  run.mockImplementationOnce(async (_, emit) => {
+    emit({ type: "session", id: "empty" });
+    throw new Error("offline");
+  });
+  await post(`/${bot.id}/messages`, { prompt: "First try" });
+  await vi.waitFor(() => expect(last()).toMatchObject({ status: "error", parts: [] }));
+  expect(db.currentChat(bot.id)?.sessionId).toBeNull();
+  await post(`/${bot.id}/messages`, { prompt: "Second try" });
+  await vi.waitFor(() => expect(last().status).toBe("done"), 5000);
+  expect(run.mock.calls[2][0].prompt).toContain("Use Postgres");
+  expect(last().parts[0]).toEqual({ type: "notice", notice: "recap" });
+  expect(db.currentChat(bot.id)?.sessionId).toBeTruthy();
+});
+
+it("does not retry once the saved session has opened, even if nothing was shown", async () => {
+  const { create, post, db, run } = start();
+  const bot = await create();
+  const chat = db.currentChat(bot.id)!;
+  db.setSession(chat.id, "saved");
+  run.mockImplementationOnce(async (_, emit) => {
+    emit({ type: "session", id: "saved" });
+    throw new SessionUnavailable("thread not found");
+  });
+  await post(`/${bot.id}/messages`, { prompt: "Deploy" });
+  await vi.waitFor(() => expect(db.history(chat.id)[0].status).toBe("error"));
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("does not repeat a turn whose session was lost after the agent acted", async () => {
+  const { create, post, db, run } = start();
+  const bot = await create();
+  const chat = db.currentChat(bot.id)!;
+  db.setSession(chat.id, "saved");
+  run.mockImplementationOnce(async (_, emit) => {
+    emit({ type: "tool", name: "Bash", input: "deploy" });
+    throw new SessionUnavailable("expired");
+  });
+  await post("/" + bot.id + "/messages", { prompt: "Deploy" });
+  await vi.waitFor(() => expect(db.history(chat.id)[0].error).toContain("fresh session"));
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(db.currentChat(bot.id)?.sessionId).toBeNull();
+});
+
+it("lets a bot search its own chats, archived ones included, but not past a provider switch", async () => {
+  const { app, create, post, db, run, other: second } = start();
+  const bot = await create();
+  const beta = await create("Beta");
+  const say = (id: string, prompt: string) => {
+    const turn = db.start(db.currentChat(id)!.id, prompt);
+    db.save({ ...turn, status: "done", parts: [{ type: "text", text: "ok" }] });
+  };
+  say(bot.id, "The database is MySQL");
+  await post(`/${bot.id}/new`);
+  say(bot.id, "Now the database is Postgres");
+  say(bot.id, "Lunch at noon");
+  say(beta.id, "database secret");
+  await post(`/${bot.id}/messages`, { prompt: "which one?" });
+  const search = async (url: string, args: object) =>
+    JSON.parse((await callTool(app, url, args, "bot_history")).result.content[0].text);
+  const { mcpUrl } = run.mock.calls[0][0];
+  expect((await search(mcpUrl, { query: "DATABASE" })).turns).toMatchObject([
+    { chat: "archived", from: "User", message: "The database is MySQL", reply: "ok" },
+    { chat: "current", message: "Now the database is Postgres" },
+  ]);
+  const { turns } = await search(mcpUrl, {});
+  expect(turns).toHaveLength(3);
+  expect((await search(mcpUrl, { before: turns[1].turn })).turns).toEqual([turns[0]]);
+  for (const bad of [{ query: 1 }, { before: "1" }, { bot: "Beta" }])
+    expect((await callTool(app, mcpUrl, bad, "bot_history")).error?.code).toBe(-32602);
+  await post(`/${bot.id}/stop`);
+  await vi.waitFor(async () =>
+    expect((await post(`/${bot.id}/provider`, { provider: "other" })).status).toBe(204),
+  );
+  // The boundary must survive a new chat, which starts without one of its own.
+  await post(`/${bot.id}/new`);
+  await post(`/${bot.id}/messages`, { prompt: "which one?" });
+  expect((await search(second.mock.calls[0][0].mcpUrl, {})).turns).toEqual([]);
+  await post(`/${bot.id}/stop`);
 });
 
 it("continues a live snapshot with just the new text after a large tool call", async () => {
