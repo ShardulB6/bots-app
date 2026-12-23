@@ -119,7 +119,7 @@ function DeleteChat({ chat, close, deleted }: { chat: ArchiveEntry; close(): voi
   async function remove() {
     setBusy(true);
     try {
-      await api(`archives/${chat.id}/remove`, {});
+      await api(`archives/${chat.id}/remove`, { botId: chat.botId });
       deleted();
     } catch (e) {
       setError((e as Error).message);
@@ -179,7 +179,7 @@ function Archive({ bot, done }: { bot?: ChatBot; done: () => void }) {
     let active = true;
     setError("");
     const load = selected
-      ? api<Turn[]>("archives/" + selected.id).then((rows) => {
+      ? api<Turn[]>(`archives/${selected.id}?bot=${selected.botId}`).then((rows) => {
           if (active) setTurns(rows);
         })
       : api<ArchiveEntry[]>("archives").then((rows) => {

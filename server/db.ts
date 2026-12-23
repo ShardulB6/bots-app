@@ -345,12 +345,13 @@ export function openDb(filename: string) {
     hasTurns(id: number) {
       return !!db.prepare("SELECT 1 FROM turns WHERE chatId=? LIMIT 1").get(id);
     },
-    isArchived(id: number) {
+    /** Chat IDs are reused after a bot is deleted, so callers must also name the bot. */
+    isArchived(id: number, botId: string) {
       return !!db
         .prepare(
-          "SELECT 1 FROM chats c WHERE id = ? AND EXISTS (SELECT 1 FROM chats WHERE botId = c.botId AND id > c.id)",
+          "SELECT 1 FROM chats c WHERE id = ? AND botId = ? AND EXISTS (SELECT 1 FROM chats WHERE botId = c.botId AND id > c.id)",
         )
-        .get(id);
+        .get(id, botId);
     },
     /** Permanent. Callers must check that the chat is archived. */
     deleteChat: db.transaction((id: number) => {

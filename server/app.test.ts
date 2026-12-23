@@ -861,7 +861,12 @@ it("promotes a remaining lead, deletes empty groups and narrows Market access", 
     draft: { ...executorDraft("cli"), name: "shared" },
     botIds: [crew.id, lead.id],
   });
-  await post("/" + lead.id + "/remove");
+  // The dialog must have named every group that goes too.
+  const before = db.bots();
+  const refused = await post("/" + lead.id + "/remove", { groups: [crew.id] });
+  expect([refused.status, (await refused.json()).error]).toEqual([409, expect.stringContaining("Solo")]);
+  expect(db.bots()).toEqual(before);
+  await post("/" + lead.id + "/remove", { groups: [solo.id] });
   expect(db.bots()).toEqual([
     scout,
     { ...crew, members: [scout.id], provider: "other", model: "small" },
@@ -901,7 +906,24 @@ it("refuses deletion while a bot or affected group is replying", async () => {
     await post("/" + id + "/stop");
     await vi.waitFor(() => expect(db.history(db.currentChat(id)!.id)[0].status).toBe("stopped"));
   }
-  expect((await post("/" + bot.id + "/remove")).status).toBe(200);
+  expect((await post("/" + bot.id + "/remove", { groups: [group.id] })).status).toBe(200);
+});
+
+it("does not open or delete another bot's archive when its chat ID is reused", async () => {
+  const { app, create, post, request, db } = start();
+  const say = (id: string) =>
+    db.save({ ...db.start(db.currentChat(id)!.id, "Private"), status: "done" });
+  const old = await create();
+  const { id } = db.currentChat(old.id)!;
+  await post(`/${old.id}/remove`);
+  const beta = await create("Beta");
+  expect(db.currentChat(beta.id)!.id).toBe(id);
+  say(beta.id);
+  await post(`/${beta.id}/new`);
+  expect((await app.request(`/api/archives/${id}?bot=${old.id}`)).status).toBe(404);
+  expect((await request(`archives/${id}/remove`, { botId: old.id })).status).toBe(404);
+  expect((await request(`archives/${id}/remove`)).status).toBe(404);
+  expect(db.archives()).toMatchObject([{ id, botId: beta.id }]);
 });
 
 it("gives new unfiled bots separate folders in app storage and keeps them across restarts", async () => {
@@ -1105,7 +1127,7 @@ it("recovers streamed chunks on restart and opens only archived chats in the arc
   for (const text of ["part", "ial"]) first.db.append(turn.id, [{ type: "text", text }]);
   first.close();
   const { app, post, db } = start(file);
-  const path = "/api/archives/" + chat.id;
+  const path = `/api/archives/${chat.id}?bot=${bot.id}`;
   expect((await app.request(path)).status).toBe(404);
   await post("/" + bot.id + "/new");
   expect(await (await app.request(path)).json()).toMatchObject([
@@ -1137,7 +1159,7 @@ it("permanently deletes only archived chats, without exposing or hiding other me
   say("also for the first agent");
   await post(`/${bot.id}/provider`, { provider: "other" });
   say("for the second agent");
-  const remove = (id: number | string) => request(`archives/${id}/remove`);
+  const remove = (id: number | string) => request(`archives/${id}/remove`, { botId: bot.id });
   expect((await remove(switched.id)).status).toBe(404);
   expect((await remove("x")).status).toBe(404);
   await post(`/${bot.id}/new`);
@@ -1146,7 +1168,7 @@ it("permanently deletes only archived chats, without exposing or hiding other me
   // This chat held both the provider boundary and the highest turn ID.
   expect((await remove(switched.id)).status).toBe(204);
   expect((await remove(switched.id)).status).toBe(404);
-  expect((await app.request("/api/archives/" + switched.id)).status).toBe(404);
+  expect((await app.request(`/api/archives/${switched.id}?bot=${bot.id}`)).status).toBe(404);
   expect(await (await app.request("/api/archives")).json()).toMatchObject([{ id: old.id }]);
   expect(texts()).toEqual([]);
   say("after deleting");
@@ -1189,6 +1211,42 @@ it("restarts a lost session from recent messages, and keeps the session after ot
     prompt: "Thanks",
   });
   expect(last().parts[0].type).toBe("text");
+});
+
+it("sends the recap again if the fresh session fails before the agent answers", async () => {
+  const { create, post, db, run } = start();
+  const bot = await create();
+  const chat = db.currentChat(bot.id)!;
+  db.setSession(chat.id, "saved");
+  db.save({ ...db.start(chat.id, "Use Postgres"), status: "done" });
+  const last = () => db.history(chat.id).at(-1)!;
+  run.mockRejectedValueOnce(new SessionUnavailable("expired"));
+  run.mockImplementationOnce(async (_, emit) => {
+    emit({ type: "session", id: "empty" });
+    throw new Error("offline");
+  });
+  await post(`/${bot.id}/messages`, { prompt: "First try" });
+  await vi.waitFor(() => expect(last()).toMatchObject({ status: "error", parts: [] }));
+  expect(db.currentChat(bot.id)?.sessionId).toBeNull();
+  await post(`/${bot.id}/messages`, { prompt: "Second try" });
+  await vi.waitFor(() => expect(last().status).toBe("done"), 5000);
+  expect(run.mock.calls[2][0].prompt).toContain("Use Postgres");
+  expect(last().parts[0]).toEqual({ type: "notice", notice: "recap" });
+  expect(db.currentChat(bot.id)?.sessionId).toBeTruthy();
+});
+
+it("does not retry once the saved session has opened, even if nothing was shown", async () => {
+  const { create, post, db, run } = start();
+  const bot = await create();
+  const chat = db.currentChat(bot.id)!;
+  db.setSession(chat.id, "saved");
+  run.mockImplementationOnce(async (_, emit) => {
+    emit({ type: "session", id: "saved" });
+    throw new SessionUnavailable("thread not found");
+  });
+  await post(`/${bot.id}/messages`, { prompt: "Deploy" });
+  await vi.waitFor(() => expect(db.history(chat.id)[0].status).toBe("error"));
+  expect(run).toHaveBeenCalledTimes(1);
 });
 
 it("does not repeat a turn whose session was lost after the agent acted", async () => {

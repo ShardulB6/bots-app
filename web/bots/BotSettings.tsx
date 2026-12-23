@@ -41,7 +41,7 @@ export function BotSettings({
     setSaving(true);
     try {
       if (deleting) {
-        save(await api<ChatBot[]>(path + "/remove", {}));
+        save(await api<ChatBot[]>(path + "/remove", { groups: removed.slice(1).map((b) => b.id) }));
       } else {
         const updated = await api<ChatBot>(path + "/settings", {
           ...Object.fromEntries(new FormData(e.currentTarget)),

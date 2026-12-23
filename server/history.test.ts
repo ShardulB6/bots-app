@@ -16,6 +16,7 @@ it("keeps the recap small however long the chat is", () => {
   const long = Array.from({ length: 500 }, (_, i) => turn(i, `ask ${i} ` + "x".repeat(9000), "y".repeat(9000)));
   const text = recap(long);
   expect(text.length).toBeLessThan(12_500);
+  expect(text).toContain("ask 498");
   expect(text).toContain("ask 499");
   expect(text.indexOf("ask 498")).toBeLessThan(text.indexOf("ask 499"));
   expect(recap(long.map((t) => ({ ...t, prompt: "hi", parts: [] }))).match(/User: hi/g)).toHaveLength(10);

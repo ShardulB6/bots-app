@@ -164,13 +164,14 @@ export function createApp(
   app.get("/api/archives", (c) => c.json(db.archives()));
   app.get("/api/archives/:id", (c) => {
     const id = Number(c.req.param("id"));
-    if (!Number.isSafeInteger(id) || !db.isArchived(id))
+    if (!Number.isSafeInteger(id) || !db.isArchived(id, c.req.query("bot") ?? ""))
       return c.json({ error: "Archive not found." }, 404);
     return c.json(db.history(id));
   });
-  app.post("/api/archives/:id/remove", (c) => {
+  app.post("/api/archives/:id/remove", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
     const id = Number(c.req.param("id"));
-    if (!Number.isSafeInteger(id) || !db.isArchived(id))
+    if (!Number.isSafeInteger(id) || !db.isArchived(id, String(body?.botId)))
       return c.json({ error: "Archive not found." }, 404);
     db.deleteChat(id);
     return c.body(null, 204);
@@ -375,7 +376,8 @@ export function createApp(
     return c.json(updated);
   });
 
-  app.post("/api/bots/:id/remove", (c) => {
+  app.post("/api/bots/:id/remove", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
     const bots = db.bots();
     const bot = bots.find((b) => b.id === c.req.param("id"));
     if (!bot) return c.json({ error: "Bot not found." }, 404);
@@ -385,6 +387,14 @@ export function createApp(
     );
     if (busy)
       return c.json({ error: `Stop the reply in ${busy.name} before deleting ${bot.name}.` }, 409);
+    // Groups can change while the dialog is open. Never delete one it did not mention.
+    const confirmed = Array.isArray(body?.groups) ? body.groups : [];
+    const unseen = removal.removed.find((b) => b !== bot && !confirmed.includes(b.id));
+    if (unseen)
+      return c.json(
+        { error: `This would now also delete ${unseen.name}. Cancel, then try again to confirm.` },
+        409,
+      );
     db.removeBots(removal);
     return c.json(db.bots());
   });
@@ -738,11 +748,26 @@ export function createApp(
         return allow ? names : names.filter((name) => saved.includes(name));
       }
       const recent = () => recap(db.history(chat.id, true));
-      const run = (sessionId: string | null) => {
+      let opened = false;
+      const run = async (sessionId: string | null) => {
         // Empty in a new chat. Otherwise the last session was lost, so start from what was said.
         const context = sessionId ? "" : recent();
-        let announce = !!context;
-        return provider.run(
+        // Keep a session that needs the recap only once the agent answers. Otherwise a failure here
+        // would leave a session that never got it.
+        let waiting = !!context;
+        let fresh = "";
+        const answered = () => {
+          if (!waiting || !fresh) return;
+          waiting = false;
+          db.setSession(chat.id, fresh);
+          add({ type: "notice", notice: "recap" });
+        };
+        const add = (part: Part) => {
+          appendPart(turn.parts, part);
+          appendPart(batch, part);
+          pending ??= setTimeout(flush, 40);
+        };
+        await provider.run(
           {
             cwd: bot.cwd,
             approve: (title, input) => approval(bot, controller.signal, title, input),
@@ -760,24 +785,24 @@ export function createApp(
           (event) => {
             if (controller.signal.aborted) return;
             if (event.type === "session") {
-              db.setSession(chat.id, event.id);
-              if (!announce) return;
-              announce = false;
-              event = { type: "notice", notice: "recap" };
+              opened = true;
+              if (waiting) fresh = event.id;
+              else db.setSession(chat.id, event.id);
+              return;
             }
-            appendPart(turn.parts, event);
-            appendPart(batch, event);
-            pending ??= setTimeout(flush, 40);
+            answered();
+            add(event);
           },
           controller.signal,
         );
+        if (!controller.signal.aborted) answered();
       };
       try {
         await run(chat.sessionId);
       } catch (error) {
         // Try again only if the agent did nothing yet, so no action can happen twice.
         const lost = chat.sessionId && error instanceof SessionUnavailable;
-        if (!lost || turn.parts.length || controller.signal.aborted) throw error;
+        if (!lost || opened || turn.parts.length || controller.signal.aborted) throw error;
         db.setSession(chat.id, null);
         await run(null);
       }
