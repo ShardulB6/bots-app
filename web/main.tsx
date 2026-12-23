@@ -169,7 +169,9 @@ function DeleteChat({ chat, close, deleted }: { chat: ArchiveEntry; close(): voi
   );
 }
 
-function Archive({ done }: { done: () => void }) {
+/** One bot's past chats. Deleted bots can't be opened, so theirs share a separate list. */
+function Archive({ bot, done }: { bot?: ChatBot; done: () => void }) {
+  const [fromDeleted, setFromDeleted] = useState(false);
   const [chats, setChats] = useState<ArchiveEntry[]>();
   const [selected, select] = useState<ArchiveEntry>();
   const [deleting, setDeleting] = useState<ArchiveEntry>();
@@ -192,13 +194,16 @@ function Archive({ done }: { done: () => void }) {
       active = false;
     };
   }, [selected]);
+  const hasDeleted = chats?.some((chat) => chat.deleted);
+  const shown = chats?.filter((chat) => (fromDeleted ? chat.deleted : chat.botId === bot?.id));
   return (
     <main className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-center gap-3 border-b border-stone-200 px-5 py-3">
-        {selected && (
+        {(selected || fromDeleted) && (
           <button
             className="button"
             onClick={() => {
+              if (!selected) setFromDeleted(false);
               select(undefined);
               setTurns(undefined);
             }}
@@ -207,7 +212,13 @@ function Archive({ done }: { done: () => void }) {
           </button>
         )}
         <h2 className="flex-1 truncate font-semibold">
-          {selected ? selected.name + " · Read only" : "Archived chats"}
+          {selected
+            ? selected.name + " · Read only"
+            : fromDeleted
+              ? "Chats from deleted bots"
+              : bot
+                ? `Past chats with ${bot.name}`
+                : "Archived chats"}
         </h2>
         {selected && (
           <button className="button" onClick={() => setDeleting(selected)}>
@@ -248,8 +259,8 @@ function Archive({ done }: { done: () => void }) {
       ) : (
         <div className="min-h-0 flex-1 overflow-auto p-5">
           <div className="mx-auto max-w-3xl divide-y divide-stone-200">
-            {chats?.length ? (
-              chats.map((chat) => (
+            {shown?.length ? (
+              shown.map((chat) => (
                 <div key={chat.id} className="flex items-center gap-1">
                   <button
                     className="block min-w-0 flex-1 rounded-lg p-3 text-left hover:bg-stone-100"
@@ -258,9 +269,8 @@ function Archive({ done }: { done: () => void }) {
                     <span className="float-right text-xs text-stone-500">
                       {chat.count} {chat.count === 1 ? "turn" : "turns"}
                     </span>
-                    <strong>{chat.name}</strong>
-                    {chat.deleted && <span className="ml-2 text-xs text-stone-500">Deleted</span>}
-                    <span className="block truncate text-sm text-stone-600">
+                    {fromDeleted && <strong>{chat.name}</strong>}
+                    <span className={`block truncate ${fromDeleted ? "text-sm text-stone-600" : ""}`}>
                       {chat.prompt ?? "Empty chat"}
                     </span>
                   </button>
@@ -276,10 +286,26 @@ function Archive({ done }: { done: () => void }) {
               ))
             ) : (
               <p className="mt-10 text-center text-stone-500">
-                {chats ? "No archived chats yet." : "Loading…"}
+                {!chats
+                  ? "Loading…"
+                  : fromDeleted
+                    ? "No chats from deleted bots."
+                    : bot
+                      ? `No past chats with ${bot.name} yet.`
+                      : "Open a bot to see its past chats."}
               </p>
             )}
           </div>
+          {hasDeleted && !fromDeleted && (
+            <p className="mt-6 text-center">
+              <button
+                className="text-sm text-stone-500 underline hover:text-stone-900"
+                onClick={() => setFromDeleted(true)}
+              >
+                Chats from deleted bots
+              </button>
+            </p>
+          )}
         </div>
       )}
     </main>
@@ -729,7 +755,7 @@ function App() {
         </div>
         <Sidebar
           data={data}
-          selected={market || archive ? undefined : current?.id}
+          selected={market ? undefined : current?.id}
           running={running}
           select={select}
           edit={edit}
@@ -751,7 +777,7 @@ function App() {
             tabs={tabs}
             bots={data.bots}
             running={running}
-            market={market || archive}
+            market={market}
             select={select}
             close={(id) => setTabs((prev) => closeTab(prev, id))}
           />
@@ -785,7 +811,7 @@ function App() {
           <ThemeToggle />
         </header>
         {approvals[0] && <Approvals key={approvals[0].id} request={approvals[0]} />}
-        {archive && <Archive done={() => setArchive(false)} />}
+        {archive && <Archive key={current?.id} bot={current} done={() => setArchive(false)} />}
         {market && <Market bots={data.bots} done={() => setMarket(false)} />}
         <div className={market || archive ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
           {current ? (
