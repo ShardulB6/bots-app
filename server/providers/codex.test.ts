@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { expect, it, vi } from "vitest";
 import { codex, codexStream } from "./codex.ts";
@@ -121,14 +124,40 @@ it("asks about every action in a scheduled run, even ones saved as always allowe
         },
         mcp_servers: { bots: { default_tools_approval_mode: "approve" }, plain: { command: "x" } },
       },
+      layers: [{ name: { type: "sessionFlags" } }, { name: { type: "user", file: "/none/config.toml" } }],
     },
   });
-  expect((await run.until({ id: "thread" })).params).toMatchObject({
-    sandbox: "read-only",
-    config: { "apps.mail.tools": { "mail.send": { approval_mode: "prompt" } } },
+  const { params } = await run.until({ id: "thread" });
+  expect(params.sandbox).toBe("read-only");
+  expect(params.config).toEqual({
+    "apps.mail.tools": { "mail.send": { approval_mode: "prompt" } },
+    "mcp_servers.plain.default_tools_approval_mode": "prompt",
   });
   run.say({ id: "thread", result: { thread: { id: "id" } } });
   await run.finish();
+});
+
+it("leaves out the shell in a scheduled run when saved rules could skip asking", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "codex-"));
+  mkdirSync(join(folder, "rules"));
+  writeFileSync(join(folder, "rules", "default.rules"), "");
+  try {
+    for (const name of [
+      { type: "user", file: join(folder, "config.toml") },
+      { type: "project", dotCodexFolder: folder },
+    ]) {
+      const run = start({ scheduled: true });
+      run.say({ id: "initialize", result: {} });
+      expect((await run.until({ id: "config" })).params.includeLayers).toBe(true);
+      run.say({ id: "config", result: { config: {}, layers: [{ name }] } });
+      const { params } = await run.until({ id: "thread" });
+      expect(params.config).toEqual({ "features.shell_tool": false });
+      run.say({ id: "thread", result: { thread: { id: "id" } } });
+      await run.finish();
+    }
+  } finally {
+    rmSync(folder, { recursive: true });
+  }
 });
 
 it("shows the user each action and passes on their answer", async () => {

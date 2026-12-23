@@ -30,7 +30,9 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
   message in its chat. One per bot, at least 5 hours apart: no 24/7 checkers.
   Runs only while the app is open; missed runs collapse into one.
   A scheduled run waits, however long it takes, for me to see and approve each
-  action, even ones I allowed before. Only Claude Code and Codex bots can have one.
+  action, even ones I allowed before. Codex can still look at things unasked: files
+  on this machine and documents its MCP servers publish.
+  Only Claude Code and Codex bots can have one.
 
 ## Screens
 
