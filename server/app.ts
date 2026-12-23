@@ -511,15 +511,6 @@ export function createApp(
     }
   });
 
-  // Holds a scheduled run's tool call until the user answers. See mcpGate.ts.
-  app.post("/api/mcp/:token/approve", async (c) => {
-    const body = await c.req.json<{ title: string; input: unknown }>().catch(() => null);
-    const active = [...running.values()].find((turn) => turn.token === c.req.param("token"));
-    if (!active?.scheduled || typeof body?.title !== "string") return c.notFound();
-    const signal = AbortSignal.any([active.controller.signal, c.req.raw.signal]);
-    return c.body(null, (await approval(active.bot, signal, body.title, body.input)) ? 204 : 403);
-  });
-
   app.get("/api/mcp/:token", (c) => c.body(null, 405, { Allow: "POST" }));
   app.post("/api/mcp/:token", async (c) => {
     const message = await c.req.json<McpRequest>().catch(() => null);

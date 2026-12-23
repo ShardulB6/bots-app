@@ -1372,12 +1372,6 @@ it("holds every action of a scheduled run, and of bots it messages, until the us
   const scout = await create("Scout");
   const pending = async () =>
     ((await (await app.request("/api/snapshot")).json()) as Snapshot).approvals;
-  const hold = (url: string, title: string) =>
-    app.request(url + "/approve", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title, input: { to: "sam" } }),
-    });
   const untilStopped = (signal: AbortSignal) =>
     new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
   run.mockImplementation((_, __, signal) => untilStopped(signal));
@@ -1388,14 +1382,13 @@ it("holds every action of a scheduled run, and of bots it messages, until the us
   runDue(1);
   const scheduled = run.mock.calls[0][0];
   expect(scheduled.scheduled).toBe(true);
-  const sent = hold(scheduled.mcpUrl, "send on mail");
+  const sent = scheduled.approve!("send on mail", { to: "sam" });
   await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
 
   // A request that expires is shown ahead of one that waits.
   await post(`/${scout.id}/messages`, { prompt: "hi" });
   const chat = run.mock.calls[1][0];
   expect(chat.scheduled).toBe(false);
-  expect((await hold(chat.mcpUrl, "send on mail")).status).toBe(404);
   const expiring = chat.approve!("Shell", {});
   expect((await pending()).map((a) => a.title)).toEqual(["Shell", "send on mail"]);
   vi.advanceTimersByTime(7 * 24 * 3_600_000);
@@ -1403,16 +1396,16 @@ it("holds every action of a scheduled run, and of bots it messages, until the us
   const [email] = await pending();
   expect(email).toMatchObject({ waits: true, canAllowForChat: false, input: { to: "sam" } });
   await request("approvals/" + email.id, { allow: true });
-  expect((await sent).status).toBe(204);
+  expect(await sent).toBe(true);
 
   await post(`/${scout.id}/stop`);
   const asked = callTool(app, scheduled.mcpUrl, { bot: "Scout", message: "Reply to Sam" });
   await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(3));
   expect(run.mock.calls[2][0].scheduled).toBe(true);
-  const held = hold(run.mock.calls[2][0].mcpUrl, "send on mail");
+  const held = run.mock.calls[2][0].approve!("send on mail", { to: "sam" });
   await vi.waitFor(async () => expect(await pending()).toHaveLength(1));
   await post(`/${bot.id}/stop`);
-  expect((await held).status).toBe(403);
+  expect(await held).toBe(false);
   expect(await pending()).toEqual([]);
   await asked;
 });

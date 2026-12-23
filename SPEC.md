@@ -54,7 +54,7 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
   send a turn, stream events back (text, tool call, done, error), and stop.
 - Adapters, in build order:
   1. **Claude Code** — `claude -p --output-format stream-json --resume <id>`.
-  2. **Codex** — `codex exec --json` (and `codex exec resume`).
+  2. **Codex** — `codex app-server` over stdio, because `codex exec` cannot ask for permission.
   3. **ACP** — one generic adapter for any CLI that speaks the Agent Client
      Protocol (Cursor, OpenCode, Gemini, and others), configured by command.
 - The app never holds API keys. Each CLI uses its own login.

@@ -2,108 +2,240 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { expect, it, vi } from "vitest";
 import { codex, codexStream } from "./codex.ts";
-import type { ProviderEvent } from "./provider.ts";
+import { SessionUnavailable, type ProviderEvent, type TurnRequest } from "./provider.ts";
 
 const { spawn, execFile } = vi.hoisted(() => ({ spawn: vi.fn(), execFile: vi.fn() }));
 vi.mock("node:child_process", () => ({ spawn, execFile }));
 
-it.each([null, "saved"])(
-  "runs Codex in the project with session %s and per-turn MCP settings",
-  async (sessionId) => {
-    const child = Object.assign(new EventEmitter(), {
-      stdin: new PassThrough(),
-      stdout: new PassThrough(),
-      stderr: new PassThrough(),
-    });
-    spawn.mockReturnValueOnce(child);
-    const { signal } = new AbortController();
-    const approveMarket = vi.fn(async () => ["docs", "local"]);
-    const run = codex.run(
-      {
-        cwd: "/project",
-        approveMarket,
-        model: "local",
-        sessionId,
-        systemPrompt: 'Role\n"Notes"',
-        mcpUrl: "http://127.0.0.1:4321/api/mcp/turn",
-        mcpServers: {
-          docs: { type: "http", url: "http://localhost:4313/mcp", headers: { "X-Test": "hi" } },
-          local: { type: "stdio", command: "node", args: ["a b"], env: { MODE: "test" } },
-        },
-        prompt: "--hello",
-      },
-      () => {},
-      signal,
-    );
-    await Promise.resolve();
-    expect(approveMarket).toHaveBeenCalledOnce();
-    expect(spawn).toHaveBeenLastCalledWith(
-      "codex",
-      [
-        "exec",
-        "--sandbox",
-        "workspace-write",
-        ...(sessionId ? ["resume"] : []),
-        "--json",
-        "--skip-git-repo-check",
-        "-c",
-        "developer_instructions=" + JSON.stringify('Role\n"Notes"'),
-        "-c",
-        'mcp_servers.bots.url="http://127.0.0.1:4321/api/mcp/turn"',
-        "-c",
-        "mcp_servers.bots.tool_timeout_sec=3600",
-        "-c",
-        'mcp_servers.bots.default_tools_approval_mode="approve"',
-        "-c",
-        'mcp_servers.docs={url="http://localhost:4313/mcp",http_headers={"X-Test"="hi"},default_tools_approval_mode="approve"}',
-        "-c",
-        'mcp_servers.local={command="node",args=["a b"],env={"MODE"="test"},default_tools_approval_mode="approve"}',
-        "--model",
-        "local",
-        ...(sessionId ? [sessionId] : []),
-        "-",
-      ],
-      { cwd: "/project" },
-    );
-    expect(child.stdin.read().toString()).toBe("--hello");
-    child.stdout.write('{"type":"turn.completed"}\n');
-    child.emit("close", 0);
-    await run;
+const turn: TurnRequest = {
+  cwd: "/project",
+  model: "local",
+  sessionId: null,
+  systemPrompt: 'Role\n"Notes"',
+  mcpUrl: "http://app/turn",
+  mcpServers: {
+    docs: { type: "http", url: "http://docs/mcp", headers: { "X-Test": "hi" } },
+    local: { type: "stdio", command: "node", args: ["a b"], env: { MODE: "test" } },
   },
-);
+  prompt: "--hello",
+  history: () => [],
+};
+
+// Plays Codex's side of one turn.
+function start(changes: Partial<TurnRequest> = {}) {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+  });
+  spawn.mockReturnValueOnce(child);
+  const events: ProviderEvent[] = [];
+  const done = codex.run({ ...turn, ...changes }, (e) => events.push(e), new AbortController().signal);
+  const sent: any[] = [];
+  child.stdin.on("data", (data) => {
+    for (const line of String(data).trim().split("\n")) sent.push(JSON.parse(line));
+  });
+  return {
+    done,
+    child,
+    events,
+    sent,
+    args: () => spawn.mock.lastCall![1] as string[],
+    say: (message: object) => child.stdout.write(JSON.stringify(message) + "\n"),
+    async until(match: object) {
+      await vi.waitFor(() => expect(sent).toContainEqual(expect.objectContaining(match)));
+      return sent.findLast((m) => Object.entries(match).every(([k, v]) => m[k] === v));
+    },
+    finish() {
+      this.say({
+        method: "turn/completed",
+        params: { threadId: "id", turn: { status: "completed" } },
+      });
+      child.emit("close", 0);
+      return done;
+    },
+  };
+}
+
+it.each([null, "id"])("runs a Codex turn with session %s and per-turn MCP settings", async (sessionId) => {
+  const approveMarket = vi.fn(async () => ["local"]);
+  const run = start({ sessionId, approveMarket });
+  await run.until({ method: "initialize" });
+  expect(run.args()).toEqual([
+    "app-server",
+    "-c",
+    'mcp_servers.bots.url="http://app/turn"',
+    "-c",
+    "mcp_servers.bots.tool_timeout_sec=3600",
+    "-c",
+    'mcp_servers.bots.default_tools_approval_mode="approve"',
+    // Declined, so its address and credentials stay out.
+    "-c",
+    'mcp_servers.docs={enabled=false,url="http://127.0.0.1"}',
+    "-c",
+    'mcp_servers.local={command="node",args=["a b"],env={"MODE"="test"},default_tools_approval_mode="approve"}',
+  ]);
+  run.say({ id: "initialize", result: {} });
+  const opened = await run.until({ id: "thread" });
+  expect(opened).toMatchObject({
+    method: sessionId ? "thread/resume" : "thread/start",
+    params: {
+      cwd: "/project",
+      model: "local",
+      developerInstructions: 'Role\n"Notes"',
+      approvalsReviewer: "user",
+      approvalPolicy: "on-request",
+      sandbox: "workspace-write",
+    },
+  });
+  expect(opened.params.threadId).toBe(sessionId ?? undefined);
+  run.say({ id: "thread", result: { thread: { id: "id" } } });
+  expect((await run.until({ id: "turn" })).params).toMatchObject({
+    threadId: "id",
+    input: [{ type: "text", text: "--hello" }],
+  });
+  await run.finish();
+  expect(run.events).toEqual([{ type: "session", id: "id" }]);
+});
+
+it("asks about every action in a scheduled run, even ones saved as always allowed", async () => {
+  const approveMarket = vi.fn(async () => ["docs", "local"]);
+  const run = start({ scheduled: true, approveMarket });
+  await run.until({ method: "initialize" });
+  expect(approveMarket).not.toHaveBeenCalled();
+  const args = run.args();
+  expect(args).toContain('web_search="disabled"');
+  expect(args).toContain('apps._default.default_tools_approval_mode="prompt"');
+  for (const name of ["docs", "local"])
+    expect(args.find((a) => a.startsWith(`mcp_servers.${name}=`))).toContain(
+      'default_tools_approval_mode="prompt"',
+    );
+  run.say({ id: "initialize", result: {} });
+  await run.until({ id: "config" });
+  run.say({
+    id: "config",
+    result: {
+      config: {
+        apps: {
+          mail: { enabled: true, tools: { "mail.send": { enabled: null, approval_mode: "approve" } } },
+        },
+        mcp_servers: { bots: { default_tools_approval_mode: "approve" }, plain: { command: "x" } },
+      },
+    },
+  });
+  expect((await run.until({ id: "thread" })).params).toMatchObject({
+    sandbox: "read-only",
+    config: { "apps.mail.tools": { "mail.send": { approval_mode: "prompt" } } },
+  });
+  run.say({ id: "thread", result: { thread: { id: "id" } } });
+  await run.finish();
+});
+
+it("shows the user each action and passes on their answer", async () => {
+  const asked: [string, unknown][] = [];
+  const replies: object[] = [];
+  let allow = true;
+  const stream = codexStream(() => {}, {
+    ...turn,
+    approve: async (title, input) => {
+      asked.push([title, input]);
+      return allow;
+    },
+  });
+  const send = async (message: object) => {
+    stream.line(JSON.stringify(message), (reply) => replies.push(reply));
+    await new Promise((resolve) => setImmediate(resolve));
+    return replies.at(-1);
+  };
+  const email = { to: "sam", body: "hi" };
+  const mail = {
+    id: 0,
+    method: "mcpServer/elicitation/request",
+    params: {
+      serverName: "codex_apps",
+      _meta: {
+        codex_approval_kind: "mcp_tool_call",
+        connector_name: "Gmail",
+        tool_name: "gmail.send_email",
+        tool_params: email,
+      },
+    },
+  };
+  expect(await send(mail)).toMatchObject({ id: 0, result: { action: "accept" } });
+  allow = false;
+  expect(await send({ ...mail, id: 1 })).toMatchObject({ id: 1, result: { action: "decline" } });
+  const command = { command: "rm x", cwd: "/project", reason: "clean up" };
+  expect(
+    await send({ id: 2, method: "item/commandExecution/requestApproval", params: command }),
+  ).toEqual({ id: 2, result: { decision: "decline" } });
+  const changes = [{ path: "a.txt", diff: "hello" }];
+  await send({ method: "item/started", params: { item: { type: "fileChange", id: "e", changes } } });
+  await send({ id: 3, method: "item/fileChange/requestApproval", params: { itemId: "e" } });
+  expect(asked).toEqual([
+    ["gmail.send_email on Gmail", email],
+    ["gmail.send_email on Gmail", email],
+    ["Shell", command],
+    ["Edit", { changes }],
+  ]);
+  // Anything else needs more than a yes or no.
+  for (const [id, method] of [
+    [4, "item/tool/requestUserInput"],
+    [5, "mcpServer/elicitation/request"],
+  ])
+    expect(await send({ id, method, params: {} })).toMatchObject({ id, error: {} });
+  expect(asked).toHaveLength(4);
+});
+
+function open(emit: (event: ProviderEvent) => void) {
+  const stream = codexStream(emit, turn);
+  const send = (message: object) => stream.line(JSON.stringify(message));
+  send({ id: "thread", result: { thread: { id: "id" } } });
+  const item = (stage: string, item: object, threadId = "id") =>
+    send({ method: "item/" + stage, params: { threadId, item } });
+  return { stream, send, item };
+}
 
 it("emits a Codex session, text and tools once, keeping reasoning private", () => {
   const events: ProviderEvent[] = [];
-  const stream = codexStream((e) => events.push(e));
-  const send = (record: object) => stream.line(JSON.stringify(record));
-  send({ type: "thread.started", thread_id: "id" });
-  send({ type: "item.completed", item: { id: "0", type: "reasoning", text: "hidden" } });
-  for (const stage of ["started", "completed"]) {
-    send({
-      type: "item." + stage,
-      item: { id: "1", type: "agent_message", text: stage === "started" ? "Hi" : "Hi!" },
-    });
-    send({ type: "item." + stage, item: { id: "2", type: "command_execution", command: "pwd" } });
-  }
-  send({
-    type: "item.completed",
-    item: { id: "3", type: "mcp_tool_call", tool: "bot_notes", arguments: {} },
-  });
-  send({ type: "turn.completed" });
+  const { stream, send, item } = open((e) => events.push(e));
+  item("completed", { id: "0", type: "reasoning", summary: ["hidden"] });
+  item("started", { id: "1", type: "agentMessage", text: "" });
+  const delta = { threadId: "id", itemId: "1", delta: "Hi" };
+  send({ method: "item/agentMessage/delta", params: delta });
+  item("completed", { id: "1", type: "agentMessage", text: "Hi!" });
+  item("completed", { id: "2", type: "agentMessage", text: "Next." });
+  for (const stage of ["started", "completed"])
+    item(stage, { id: "3", type: "commandExecution", command: "pwd" });
+  item("completed", { id: "4", type: "mcpToolCall", tool: "bot_notes", arguments: {} });
+  item("completed", { id: "5", type: "agentMessage", text: "From a sub-agent" }, "other");
+  send({ method: "turn/completed", params: { threadId: "other", turn: { status: "completed" } } });
+  expect(stream.finished).toBe(false);
+  send({ method: "turn/completed", params: { threadId: "id", turn: { status: "completed" } } });
   stream.finish();
   expect(events).toEqual([
     { type: "session", id: "id" },
     { type: "text", text: "Hi" },
-    { type: "tool", name: "Shell", input: "pwd" },
     { type: "text", text: "!" },
+    { type: "text", text: "\n\nNext." },
+    { type: "tool", name: "Shell", input: "pwd" },
     { type: "tool", name: "bot_notes", input: {} },
   ]);
 });
 
-it("rejects incomplete and failed Codex turns", () => {
-  const stream = codexStream(() => {});
+it("rejects incomplete, failed and unavailable Codex turns", async () => {
+  const { stream, send } = open(() => {});
   expect(() => stream.finish()).toThrow("without a result");
-  expect(() => stream.line('{"type":"turn.failed","error":{"message":"offline"}}')).toThrow("offline");
+  const failed = { status: "failed", error: { message: "offline" } };
+  expect(() => send({ method: "turn/completed", params: { threadId: "id", turn: failed } })).toThrow(
+    "offline",
+  );
+  const run = start({ sessionId: "gone", mcpServers: {} });
+  const rejected = expect(run.done).rejects.toThrow(SessionUnavailable);
+  await run.until({ method: "initialize" });
+  run.say({ id: "thread", error: { code: -32600, message: "no rollout found for thread id gone" } });
+  await vi.waitFor(() => expect(run.child.stdout.destroyed).toBe(true));
+  run.child.emit("close", null);
+  await rejected;
 });
 
 it("checks the CLI login and lists only visible models", async () => {
@@ -131,105 +263,4 @@ it("checks the CLI login and lists only visible models", async () => {
     }),
   );
   expect(await codex.check()).toMatchObject({ state: "ready", models: ["shown"] });
-});
-
-it("separates successive Codex messages while joining updates to the same message", () => {
-  let text = "";
-  const stream = codexStream((e) => {
-    if (e.type === "text") text += e.text;
-  });
-  for (const [id, part] of [
-    ["a", "Hi"],
-    ["a", "Hi!"],
-    ["b", "Next."],
-  ]) {
-    stream.line(
-      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: part, id } }),
-    );
-  }
-  expect(text).toBe("Hi!\n\nNext.");
-});
-
-it("disables declined Market servers without passing credentials or losing the built-in tools", async () => {
-  const child = Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(),
-    stdout: new PassThrough(),
-    stderr: new PassThrough(),
-  });
-  spawn.mockReturnValueOnce(child);
-  const run = codex.run(
-    {
-      cwd: "/project",
-      systemPrompt: "test",
-      sessionId: null,
-      prompt: "test",
-      mcpUrl: "http://127.0.0.1:4321/api/mcp/turn",
-      mcpServers: {
-        docs: { type: "http", url: "https://example.org", headers: { Authorization: "private" } },
-        executor: { type: "stdio", command: "executor", args: ["mcp"], env: {} },
-      },
-      approveMarket: async () => ["executor"],
-    },
-    () => {},
-    new AbortController().signal,
-  );
-  await Promise.resolve();
-  const args = spawn.mock.lastCall![1] as string[];
-  expect(args).toContain('mcp_servers.bots.default_tools_approval_mode="approve"');
-  expect(args.find((a) => a.startsWith("mcp_servers.docs="))).toContain("enabled=false");
-  expect(args.find((a) => a.startsWith("mcp_servers.executor="))).toContain('command="executor"');
-  expect(args.join(" ")).not.toMatch(/private|example.org/);
-  child.stdout.write('{"type":"turn.completed"}\n');
-  child.emit("close", 0);
-  await run;
-});
-
-it("sends every Market server through the gate in a scheduled run", async () => {
-  const child = Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(),
-    stdout: new PassThrough(),
-    stderr: new PassThrough(),
-  });
-  spawn.mockReturnValueOnce(child);
-  const approveMarket = vi.fn(async () => ["docs", "local"]);
-  const run = codex.run(
-    {
-      cwd: "/project",
-      approveMarket,
-      model: "",
-      sessionId: null,
-      systemPrompt: "",
-      mcpUrl: "http://app/turn",
-      mcpServers: {
-        docs: { type: "http", url: "http://docs/mcp", headers: {} },
-        local: { type: "stdio", command: "local-server", args: [], env: {} },
-      },
-      prompt: "hi",
-      scheduled: true,
-    },
-    () => {},
-    new AbortController().signal,
-  );
-  const args: string[] = spawn.mock.lastCall![1];
-  expect(args[args.indexOf("--sandbox") + 1]).toBe("read-only");
-  expect(args).toContain('web_search="disabled"');
-  expect(args).toContain('approval_policy="never"');
-  // Called any other way, a held tool has the model poll, which spends tokens.
-  expect(args).toContain(
-    'features.code_mode.direct_only_tool_namespaces=["mcp__bots","mcp__docs","mcp__local"]',
-  );
-  // Earlier "Allow for this chat" answers don't count.
-  expect(approveMarket).not.toHaveBeenCalled();
-  for (const [name, target] of [
-    ["docs", "mcpStdio.ts"],
-    ["local", "local-server"],
-  ]) {
-    const config = args.find((arg) => arg.startsWith(`mcp_servers.${name}=`))!;
-    expect(config).toContain(`command=${JSON.stringify(process.execPath)}`);
-    expect(config).toContain(`mcpGate.ts","http://app/turn/approve","${name}"]`);
-    expect(config).toContain(target);
-  }
-  child.stdout.write('{"type":"turn.completed"}\n');
-  child.emit("close", 0);
-  await run;
 });
