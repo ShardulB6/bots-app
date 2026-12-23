@@ -2,33 +2,31 @@ import { useState } from "react";
 import type { ChatBot } from "../../shared/chat.ts";
 import { api } from "../api.ts";
 import { Sprite } from "./BotAvatar.tsx";
-import { BOT_SPRITES } from "./sprites.ts";
+import { BOT_SPRITES, botSprite } from "./sprites.ts";
 
 export function AvatarPicker({ bot }: { bot?: ChatBot }) {
   const [value, setValue] = useState(bot?.avatar ?? "");
-  const choices = ["", ...BOT_SPRITES.map((sprite) => sprite.name)];
+  const selected = value || (bot && botSprite(bot).name);
   return (
     <fieldset className="min-w-0">
       <legend className={bot ? "sr-only" : "mb-2 text-sm font-medium"}>Avatar</legend>
       <input type="hidden" name="avatar" value={value} />
-      <div className={`grid grid-cols-5 gap-1 ${bot ? "gap-2" : "sm:grid-cols-10"}`}>
-        {choices.map((name) => (
+      <div className={`grid grid-cols-3 ${bot ? "gap-2" : "gap-1 sm:grid-cols-9"}`}>
+        {BOT_SPRITES.map(({ name }) => (
           <button
             key={name}
             type="button"
-            aria-label={(name || "Automatic") + " avatar"}
-            title={name || "Automatic"}
+            aria-label={`${name} avatar`}
+            title={name}
             className={`flex flex-col items-center justify-center gap-1 rounded-lg border border-transparent text-xs text-stone-600 hover:bg-stone-100 aria-pressed:border-stone-400 aria-pressed:bg-stone-100 ${bot ? "h-18" : "h-9"}`}
             onClick={() => setValue(name)}
-            aria-pressed={name === value}
+            aria-pressed={name === selected}
           >
-            {(bot || name) && (
-              <Sprite
-                bot={{ id: bot?.id ?? "preview", avatar: name || undefined }}
-                className={bot ? "size-8" : "size-6"}
-              />
-            )}
-            {(bot || !name) && (name || "Auto")}
+            <Sprite
+              bot={{ id: bot?.id ?? "preview", avatar: name }}
+              className={bot ? "size-8" : "size-6"}
+            />
+            {bot && name}
           </button>
         ))}
       </div>
