@@ -1,3 +1,5 @@
+import { existsSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   SessionUnavailable,
   probe,
@@ -21,6 +23,15 @@ function alwaysAsk(saved: Json | null | undefined): Json {
     }
   }
   return ask;
+}
+
+// A saved command rule can run a command unasked and outside the sandbox.
+function hasRules(layers: { name: Json }[]) {
+  return layers.some(({ name }) => {
+    const folder = name.dotCodexFolder ?? (name.file && dirname(name.file));
+    const rules = folder && join(folder, "rules");
+    return rules && existsSync(rules) && readdirSync(rules).length > 0;
+  });
 }
 
 /** One turn over Codex's app-server protocol, starting from the reply to `initialize`. */
@@ -132,16 +143,21 @@ export function codexStream(
       }
       if (id === "initialize") {
         respond({ method: "initialized" });
-        if (turn.scheduled) respond({ id: "config", method: "config/read", params: { cwd: turn.cwd } });
+        const params = { cwd: turn.cwd, includeLayers: true };
+        if (turn.scheduled) respond({ id: "config", method: "config/read", params });
         else open(respond);
       } else if (id === "config") {
         // A shorter path would replace the server's other settings.
         const config: Json = {};
+        // Codex can't be told to ignore the rules, so go without the shell.
+        if (hasRules(result.layers)) config["features.shell_tool"] = false;
         for (const group of ["apps", "mcp_servers"])
           for (const [name, saved] of Object.entries<Json>(result.config[group] ?? {})) {
             if (name === "bots") continue;
-            for (const [key, value] of Object.entries(alwaysAsk(saved)))
-              config[`${group}.${name}.${key}`] = value;
+            const ask = alwaysAsk(saved);
+            // Without a mode, Codex skips asking for tools that call themselves read-only.
+            if (group === "mcp_servers") ask.default_tools_approval_mode = "prompt";
+            for (const [key, value] of Object.entries(ask)) config[`${group}.${name}.${key}`] = value;
           }
         open(respond, config);
       } else if (id === "thread") {
