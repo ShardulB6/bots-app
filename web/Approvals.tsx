@@ -16,7 +16,7 @@ export function Approvals({ request }: { request: Approval }) {
   }
   const text = JSON.stringify(request.input, null, 2);
   // An email is easier to check with its real line breaks.
-  const shown = request.waits ? text.replace(/(?<!\\)\\n/g, "\n") : text;
+  const shown = text.replace(/(?<!\\)\\n/g, "\n");
   return (
     <section
       aria-label="Permission request"
@@ -27,10 +27,8 @@ export function Approvals({ request }: { request: Approval }) {
           {request.wording?.heading ?? `${request.bot} wants to use ${request.title}`}
         </strong>
         <p className="my-1 text-xs text-stone-600">{request.cwd}</p>
-        {/* Schedules and their actions are shown in full above the button, so nothing can go unseen. */}
-        <pre
-          className={`${request.wording || request.waits ? "" : "max-h-44 overflow-auto"} rounded-lg bg-white/80 p-2 text-xs whitespace-pre-wrap`}
-        >
+        {/* Shown in full above the button, so nothing can go unseen. */}
+        <pre className="rounded-lg bg-white/80 p-2 text-xs whitespace-pre-wrap">
           {request.wording ? String(request.input) : shown}
         </pre>
         <p className="mt-2 text-xs text-stone-600">

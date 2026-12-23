@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
   client,
@@ -14,7 +15,6 @@ import {
 import type { TurnServers } from "../../shared/market.ts";
 import type { ProviderInfo, ProviderStatus } from "../../shared/chat.ts";
 import {
-  httpBridge,
   terminate,
   SessionUnavailable,
   type Provider,
@@ -32,8 +32,12 @@ function mcpServers(turn: TurnRequest, http?: boolean): McpServer[] {
   return Object.entries(servers).map(([name, t]): McpServer => {
     if (t.type === "stdio") return { name, command: t.command, args: t.args, env: pairs(t.env) };
     if (http) return { type: "http", name, url: t.url, headers: pairs(t.headers) };
-    const bridge = httpBridge(t.url, t.headers);
-    return { name, ...bridge, env: pairs(bridge.env) };
+    return {
+      name,
+      command: process.execPath,
+      args: ["--experimental-strip-types", resolve("server/mcpStdio.ts"), t.url],
+      env: [{ name: "BOTS_MCP_HEADERS", value: JSON.stringify(t.headers) }],
+    };
   });
 }
 
