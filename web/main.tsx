@@ -21,6 +21,7 @@ import { Reply } from "./Reply.tsx";
 import { openTab, closeTab, restoreTabs, type Tabs } from "./tabs.ts";
 import { Market } from "./market/Market.tsx";
 import { Sidebar } from "./Sidebar.tsx";
+import { SidebarResizer } from "./SidebarResizer.tsx";
 import { BotForm, NotesEditor, Organize, type Editor } from "./Editor.tsx";
 import { Providers, ChangeProvider } from "./Providers.tsx";
 import { api } from "./api.ts";
@@ -209,12 +210,12 @@ function ProvidersButton({ open }: { open: () => void }) {
   return (
     <button className="button" aria-label="Providers" title="Providers" onClick={open}>
       <Icon name="terminal" />
-      <span className="hidden sm:inline">Providers</span>
+      <span className="hidden @xl:inline">Providers</span>
     </button>
   );
 }
 
-// Beside the chat on wide windows, above it on narrow ones.
+// Beside the chat in a wide pane, above it in a narrow one.
 function ScheduleCard({
   schedule,
   busy,
@@ -234,7 +235,7 @@ function ScheduleCard({
   return (
     <aside
       aria-label="Schedule"
-      className="mx-3 mt-3 shrink-0 self-stretch rounded-2xl border border-stone-200 bg-stone-50 text-sm shadow-sm lg:ml-0 lg:w-64 lg:self-start"
+      className="mx-3 mt-3 shrink-0 self-stretch rounded-2xl border border-stone-200 bg-stone-50 text-sm shadow-sm @3xl:ml-0 @3xl:w-64 @3xl:self-start"
     >
       <h2 className="px-4 pt-3 text-xs font-medium text-stone-500">Schedule</h2>
       <div className="flex items-start gap-3 px-4 py-3">
@@ -245,7 +246,7 @@ function ScheduleCard({
           </p>
           <p className="text-xs leading-5 text-stone-500">Next: {next}</p>
           <p
-            className="mt-2 line-clamp-2 wrap-anywhere text-stone-600 lg:line-clamp-5"
+            className="mt-2 line-clamp-2 wrap-anywhere text-stone-600 @3xl:line-clamp-5"
             title={schedule.message}
           >
             {schedule.message}
@@ -314,7 +315,7 @@ function Chat({
   }
 
   return (
-    <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <main className="@container flex min-h-0 min-w-0 flex-1 flex-col">
       <header className="flex items-center gap-2 border-b border-stone-200 px-3 py-4 sm:gap-3 sm:px-5">
         {bot.members ? (
           <BotAvatar bot={bot} members={members} working={working} />
@@ -349,7 +350,7 @@ function Chat({
           onClick={() => edit({ kind: "settings", bot })}
         >
           <Icon name="settings" />
-          <span className="hidden lg:inline">Settings</span>
+          <span className="hidden @3xl:inline">Settings</span>
         </button>
         <button
           className="button"
@@ -358,7 +359,7 @@ function Chat({
           onClick={() => edit({ kind: "notes", bot: speaker })}
         >
           <Icon name="notes" />
-          <span className="hidden sm:inline">{members.length ? "Lead notes" : "Notes"}</span>
+          <span className="hidden @2xl:inline">{members.length ? "Lead notes" : "Notes"}</span>
         </button>
         <button
           className="button"
@@ -368,7 +369,7 @@ function Chat({
           onClick={() => edit({ kind: "move", bot })}
         >
           <Icon name="folder" />
-          <span className="hidden sm:inline">Move</span>
+          <span className="hidden @2xl:inline">Move</span>
         </button>
         <button
           className="button"
@@ -378,10 +379,10 @@ function Chat({
           title="Archive this conversation and start a new one"
         >
           <Icon name="chat" />
-          <span className="hidden sm:inline">New chat</span>
+          <span className="hidden @2xl:inline">New chat</span>
         </button>
       </header>
-      <div className="flex min-h-0 flex-1 flex-col-reverse lg:flex-row">
+      <div className="flex min-h-0 flex-1 flex-col-reverse @3xl:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {turns.length ? (
             <Messages bot={speaker} turns={turns} />
@@ -597,7 +598,7 @@ function App() {
         />
       )}
       <aside
-        className={`${menu ? "fixed inset-y-0 left-0 z-20 flex" : "hidden"} w-72 shrink-0 flex-col border-r border-stone-200 bg-stone-50 p-4 md:static md:flex`}
+        className={`${menu ? "fixed inset-y-0 left-0 z-20 flex" : "hidden"} @container w-72 shrink-0 flex-col border-r border-stone-200 bg-stone-50 p-4 md:relative md:flex md:w-[var(--sidebar,18rem)]`}
       >
         <div className="flex items-center justify-between px-1 py-1">
           <Brand />
@@ -617,9 +618,14 @@ function App() {
               <Icon name="group" />
             </button>
           )}
-          <button className="button px-2.5! py-2!" onClick={() => edit({ kind: "bot", location: "" })}>
+          <button
+            className="button px-2.5! py-2!"
+            aria-label="New bot"
+            title="New bot"
+            onClick={() => edit({ kind: "bot", location: "" })}
+          >
             <Icon name="add" />
-            New bot
+            <span className="hidden @min-[15.5rem]:inline">New bot</span>
           </button>
         </div>
         <Sidebar
@@ -635,8 +641,9 @@ function App() {
             setCollapsed((ids) => (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]))
           }
         />
+        <SidebarResizer />
       </aside>
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="@container flex min-w-0 flex-1 flex-col">
         <header className="flex h-13 shrink-0 items-center gap-2 border-b border-stone-200 bg-stone-50 pr-3">
           <button className="ml-3 md:hidden" aria-label="Show bots" onClick={() => setMenu(true)}>
             <Icon name="menu" />
@@ -660,7 +667,7 @@ function App() {
             }}
           >
             <Icon name="archive" />
-            <span className="hidden lg:inline">Archive</span>
+            <span className="hidden @3xl:inline">Archive</span>
           </button>
           <button
             className="button py-2! aria-pressed:bg-stone-200"
@@ -673,7 +680,7 @@ function App() {
             }}
           >
             <Icon name="market" />
-            <span className="hidden sm:inline">Market</span>
+            <span className="hidden @xl:inline">Market</span>
           </button>
           <ProvidersButton open={() => edit({ kind: "providers" })} />
           <ThemeToggle />
