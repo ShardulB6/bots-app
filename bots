@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+CDPATH='' cd -P "$(dirname "$0")"
+die() { echo "$*" >&2; exit 1; }
+
+[ "$(id -u)" != 0 ] || die "Run Bots as your normal user, without sudo."
+node -e 'const [major, minor] = process.versions.node.split(".").map(Number);
+  process.exit(major > 22 || (major === 22 && minor >= 12) ? 0 : 1)' ||
+  die "Install Node.js 22.12 or newer first."
+
+case ${1:-start} in
+  install)
+    umask 077
+    case $(pnpm --version) in
+      12.*) ;;
+      *) die "Install pnpm 12 first." ;;
+    esac
+    pnpm install --frozen-lockfile --ignore-scripts --prod=false
+    pnpm build
+    echo "Bots is ready. Start it with \"$PWD/bots\""
+    ;;
+  start)
+    [ -f dist/index.html ] || die "Build Bots first with \"$PWD/bots\" install"
+    exec node --experimental-strip-types server/start.ts
+    ;;
+  *) die "Usage: bots [install|start]" ;;
+esac
