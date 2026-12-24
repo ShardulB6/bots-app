@@ -192,6 +192,17 @@ it("rejects other hosts and cross-origin requests to the local app", async () =>
   expect(res.status).toBe(403);
 });
 
+it("lets T3 Code read the bots but nothing else", async () => {
+  const { app } = start();
+  const headers = { origin: "t3code://app", "Content-Type": "application/json" };
+  const list = await app.request("/api/bots", { headers });
+  expect(list.status).toBe(200);
+  expect(list.headers.get("Access-Control-Allow-Origin")).toBe("t3code://app");
+  expect((await app.request("/api/archives", { headers })).status).toBe(403);
+  const create = { method: "POST", headers, body: JSON.stringify({ name: "Atlas" }) };
+  expect((await app.request("/api/bots", create)).status).toBe(403);
+});
+
 it("keeps existing bots and chats unfiled when upgrading the old schema", () => {
   const filename = join(tempDirectory(), "old.sqlite");
   const old = new Database(filename);

@@ -88,6 +88,7 @@ export type ChatEvent = { history: Turn[] } | { turn: Turn } | { delta: { id: nu
 
 export interface Approval {
   id: string;
+  botId: string;
   bot: string;
   cwd: string;
   title: string;

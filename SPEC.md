@@ -50,6 +50,12 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
 6. **Market** — a list of MCP servers. Add one (name + command or URL) and turn
    it on for all bots or specific bots.
 
+## Inside T3 Code
+
+A custom T3 Code frontend (a separate repo) can list these bots in T3 Code's sidebar and show
+their chats. It reads `/api/bots` and `/api/live`, and frames this app's own page at
+`/?embed&bot=<id>`. This app still has to be running.
+
 ## How bots run
 
 - Every agent CLI sits behind one small `Provider` interface: check it's
