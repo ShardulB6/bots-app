@@ -39,7 +39,10 @@ function isDirectory(path: string) {
 const field = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 const directory = (value: string) => resolve(value.replace(/^~(?=\/|$)/, homedir()));
 
+// What T3 Code's bot chats use: list and add bots, chat, and answer permission requests.
 const T3_CODE_ORIGIN = "t3code://app";
+const T3_CODE_ROUTES =
+  /^\/api\/(bots|live|snapshot|bots\/[^/]+\/(messages|stop|new)|approvals\/[^/]+)$/;
 
 export function createApp(
   db: ReturnType<typeof openDb>,
@@ -138,16 +141,19 @@ export function createApp(
   app.use("*", async (c, next) => {
     const url = new URL(c.req.url);
     const origin = c.req.header("origin");
-    // T3 Code's sidebar lists the bots. It may only read; its chat view is this app's own page.
-    const forT3Code = c.req.method === "GET" && ["/api/bots", "/api/live"].includes(url.pathname);
-    // Always sent, because T3 Code desktop removes its Origin from requests.
-    if (forT3Code) c.header("Access-Control-Allow-Origin", T3_CODE_ORIGIN);
+    const forT3Code = T3_CODE_ROUTES.test(url.pathname);
+    if (forT3Code) {
+      // Always sent, because T3 Code desktop removes its Origin from requests.
+      c.header("Access-Control-Allow-Origin", T3_CODE_ORIGIN);
+      c.header("Access-Control-Allow-Headers", "Content-Type");
+    }
     if (
       !["localhost", "127.0.0.1"].includes(url.hostname) ||
       (origin && origin !== url.origin && !(forT3Code && origin === T3_CODE_ORIGIN))
     ) {
       return c.json({ error: "Local requests only." }, 403);
     }
+    if (c.req.method === "OPTIONS" && forT3Code) return c.body(null, 204);
     if (c.req.method === "POST" && c.req.header("content-type")?.split(";")[0] !== "application/json") {
       return c.json({ error: "Expected JSON." }, 415);
     }
@@ -825,6 +831,7 @@ export function createApp(
         turn.error += " Send another message to start a fresh session.";
       }
     } finally {
+      turn.finishedAt = Date.now();
       if (controller.signal.aborted) {
         turn.status = "stopped";
         delete turn.error;

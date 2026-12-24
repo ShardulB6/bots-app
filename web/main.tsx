@@ -26,10 +26,6 @@ import { BotForm, NotesEditor, Organize, type Editor } from "./Editor.tsx";
 import { Providers, ChangeProvider } from "./Providers.tsx";
 import { api } from "./api.ts";
 
-// T3 Code shows one chat in a frame: /?embed&bot=<id>&theme=dark, or /?embed&new for the new bot form.
-const params = new URLSearchParams(window.location.search);
-const embedded = params.has("embed");
-
 function Brand() {
   return (
     <div className="flex items-center gap-2 text-[22px] font-bold tracking-tight">
@@ -399,7 +395,6 @@ function Chat({
   function writeDraft(value: string) {
     if (value) drafts.set(bot.id, value);
     else drafts.delete(bot.id);
-    sessionStorage.setItem("drafts", JSON.stringify([...drafts]));
     setDraft(value);
   }
   const [busy, setBusy] = useState(false);
@@ -582,9 +577,7 @@ function App() {
   const [market, setMarket] = useState(false);
   const [archive, setArchive] = useState(false);
   const { running, history, online, approvals, workspaceRevision } = useLive(tabs.active ?? undefined);
-  const [drafts] = useState(
-    () => new Map<string, string>(JSON.parse(sessionStorage.getItem("drafts") ?? "[]")),
-  );
+  const [drafts] = useState(() => new Map<string, string>());
   const [menu, setMenu] = useState(false);
   const [editor, setEditor] = useState<Editor>();
   const [location, setLocation] = useState("");
@@ -602,16 +595,9 @@ function App() {
         const workspace = await api<Workspace>("bots");
         if (!active) return;
         if (!initialized.current) {
-          if (embedded) {
-            const bot = workspace.bots.find((b) => b.id === params.get("bot"));
-            if (bot) setTabs({ ids: [bot.id], active: bot.id });
-            else if (params.has("new") && workspace.bots.length)
-              setEditor({ kind: "bot", location: "" });
-          } else {
-            setTabs(
-              restoreTabs(sessionStorage.getItem("tabs"), workspace.bots, localStorage.getItem("bot")),
-            );
-          }
+          setTabs(
+            restoreTabs(sessionStorage.getItem("tabs"), workspace.bots, localStorage.getItem("bot")),
+          );
           initialized.current = true;
         } else {
           const ids = new Set(workspace.bots.map((b) => b.id));
@@ -639,7 +625,7 @@ function App() {
     localStorage.setItem("collapsed", JSON.stringify(collapsed));
   }, [collapsed]);
   useEffect(() => {
-    if (data && !embedded) sessionStorage.setItem("tabs", JSON.stringify(tabs));
+    if (data) sessionStorage.setItem("tabs", JSON.stringify(tabs));
   }, [data, tabs]);
   if (error) return <p role="alert">{error}</p>;
   if (!data) return null;
@@ -716,7 +702,7 @@ function App() {
         />
       )}
       <aside
-        className={`${menu ? "fixed inset-y-0 left-0 z-20 flex" : "hidden"} @container w-72 shrink-0 flex-col border-r border-stone-200 bg-stone-50 p-4 ${embedded ? "" : "md:relative md:flex"} md:w-[var(--sidebar,18rem)]`}
+        className={`${menu ? "fixed inset-y-0 left-0 z-20 flex" : "hidden"} @container w-72 shrink-0 flex-col border-r border-stone-200 bg-stone-50 p-4 md:relative md:flex md:w-[var(--sidebar,18rem)]`}
       >
         <div className="flex items-center justify-between px-1 py-1">
           <Brand />
@@ -762,9 +748,7 @@ function App() {
         <SidebarResizer />
       </aside>
       <div className="@container flex min-w-0 flex-1 flex-col">
-        <header
-          className={`${embedded ? "hidden" : "flex"} h-13 shrink-0 items-center gap-2 border-b border-stone-200 bg-stone-50 pr-3`}
-        >
+        <header className="flex h-13 shrink-0 items-center gap-2 border-b border-stone-200 bg-stone-50 pr-3">
           <button className="ml-3 md:hidden" aria-label="Show bots" onClick={() => setMenu(true)}>
             <Icon name="menu" />
           </button>

@@ -192,15 +192,34 @@ it("rejects other hosts and cross-origin requests to the local app", async () =>
   expect(res.status).toBe(403);
 });
 
-it("lets T3 Code read the bots but nothing else", async () => {
+it("lets T3 Code chat with bots but not change the workspace", async () => {
   const { app } = start();
   const headers = { origin: "t3code://app", "Content-Type": "application/json" };
-  const list = await app.request("/api/bots", { headers });
-  expect(list.status).toBe(200);
-  expect(list.headers.get("Access-Control-Allow-Origin")).toBe("t3code://app");
+  const post = (path: string, body: unknown, from = headers) =>
+    app.request("/api/" + path, { method: "POST", headers: from, body: JSON.stringify(body) });
+
+  const preflight = await app.request("/api/bots/x/messages", { method: "OPTIONS", headers });
+  expect(preflight.status).toBe(204);
+  expect(preflight.headers.get("Access-Control-Allow-Origin")).toBe("t3code://app");
+  expect(preflight.headers.get("Access-Control-Allow-Headers")).toBe("Content-Type");
+
+  const bot = await (await post("bots", { name: "Atlas" })).json();
+  const sent = await post(`bots/${bot.id}/messages`, { prompt: "Hello" });
+  expect(sent.status).toBe(202);
+  expect(sent.headers.get("Access-Control-Allow-Origin")).toBe("t3code://app");
+  expect((await app.request("/api/snapshot?bot=" + bot.id, { headers })).status).toBe(200);
+  expect((await post(`bots/${bot.id}/stop`, {})).status).toBe(204);
+  // Errors stay readable.
+  const expired = await post("approvals/gone", { allow: true });
+  expect(expired.status).toBe(404);
+  expect(expired.headers.get("Access-Control-Allow-Origin")).toBe("t3code://app");
+
   expect((await app.request("/api/archives", { headers })).status).toBe(403);
-  const create = { method: "POST", headers, body: JSON.stringify({ name: "Atlas" }) };
-  expect((await app.request("/api/bots", create)).status).toBe(403);
+  expect((await post(`bots/${bot.id}/remove`, {})).status).toBe(403);
+  const other = { ...headers, origin: "https://example.com" };
+  expect((await post(`bots/${bot.id}/messages`, { prompt: "Hi" }, other)).status).toBe(403);
+  const probe = await app.request("/api/bots", { method: "OPTIONS", headers: other });
+  expect(probe.status).toBe(403);
 });
 
 it("keeps existing bots and chats unfiled when upgrading the old schema", () => {

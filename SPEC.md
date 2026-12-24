@@ -52,9 +52,10 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
 
 ## Inside T3 Code
 
-A custom T3 Code frontend (a separate repo) can list these bots in T3 Code's sidebar and show
-their chats. It reads `/api/bots` and `/api/live`, and frames this app's own page at
-`/?embed&bot=<id>`. This app still has to be running.
+A custom T3 Code frontend (a separate repo) can show these bots in T3 Code's sidebar and chat
+with them in T3 Code's own chat view. This app still runs the bots and keeps their chats, so it
+has to be running. T3 Code (`t3code://app`) may list and add bots, read and send messages, stop
+a reply, start a new chat, and answer permission requests. Everything else stays in this app.
 
 ## How bots run
 

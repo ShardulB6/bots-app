@@ -79,6 +79,12 @@ export function openDb(filename: string) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name = 'sender'").get()) {
     db.exec("ALTER TABLE turns ADD COLUMN sender TEXT");
   }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name = 'startedAt'").get()) {
+    db.exec(`
+      ALTER TABLE turns ADD COLUMN startedAt INTEGER;
+      ALTER TABLE turns ADD COLUMN finishedAt INTEGER;
+    `);
+  }
 
   if (!db.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'contextAfter'").get()) {
     db.exec("ALTER TABLE chats ADD COLUMN contextAfter INTEGER NOT NULL DEFAULT 0");
@@ -144,7 +150,7 @@ export function openDb(filename: string) {
   function readTurns(where: string, ...values: (string | number)[]): Turn[] {
     return db
       .prepare<(string | number)[], Omit<Turn, "parts"> & { parts: string }>(
-        `SELECT id, prompt, sender, parts, status, error FROM turns WHERE ${where} ORDER BY id`,
+        `SELECT id, prompt, sender, parts, status, error, startedAt, finishedAt FROM turns WHERE ${where} ORDER BY id`,
       )
       .all(...values)
       .map((row) => {
@@ -155,7 +161,14 @@ export function openDb(filename: string) {
             .all(row.id))
             for (const part of JSON.parse(chunk.parts)) appendPart(parts, part);
         }
-        return { ...row, parts, sender: row.sender ?? undefined, error: row.error ?? undefined };
+        return {
+          ...row,
+          parts,
+          sender: row.sender ?? undefined,
+          error: row.error ?? undefined,
+          startedAt: row.startedAt ?? undefined,
+          finishedAt: row.finishedAt ?? undefined,
+        };
       });
   }
 
@@ -410,17 +423,19 @@ export function openDb(filename: string) {
       );
     },
     start(chatId: number, prompt: string, sender?: string): Turn {
+      const startedAt = Date.now();
       const { lastInsertRowid } = db
-        .prepare("INSERT INTO turns (chatId, prompt, sender) VALUES (?, ?, ?)")
-        .run(chatId, prompt, sender ?? null);
-      return { id: Number(lastInsertRowid), prompt, sender, parts: [], status: "running" };
+        .prepare("INSERT INTO turns (chatId, prompt, sender, startedAt) VALUES (?, ?, ?, ?)")
+        .run(chatId, prompt, sender ?? null, startedAt);
+      return { id: Number(lastInsertRowid), prompt, sender, parts: [], status: "running", startedAt };
     },
     save: db.transaction((turn: Turn) => {
       db.prepare("DELETE FROM turnChunks WHERE turnId=?").run(turn.id);
-      db.prepare("UPDATE turns SET parts = ?, status = ?, error = ? WHERE id = ?").run(
+      db.prepare("UPDATE turns SET parts = ?, status = ?, error = ?, finishedAt = ? WHERE id = ?").run(
         JSON.stringify(turn.parts),
         turn.status,
         turn.error ?? null,
+        turn.finishedAt ?? null,
         turn.id,
       );
     }),

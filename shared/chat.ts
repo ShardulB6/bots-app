@@ -82,6 +82,9 @@ export interface Turn {
   parts: Part[];
   status: "running" | "done" | "stopped" | "error";
   error?: string;
+  /** Epoch milliseconds. Missing on turns saved before times were kept, or cut off by a restart. */
+  startedAt?: number;
+  finishedAt?: number;
 }
 
 export type ChatEvent = { history: Turn[] } | { turn: Turn } | { delta: { id: number; parts: Part[] } };
