@@ -395,9 +395,11 @@ export function openDb(filename: string) {
     setSession(chatId: number, sessionId: string | null) {
       db.prepare("UPDATE chats SET sessionId = ? WHERE id = ?").run(sessionId, chatId);
     },
-    append(id: number, parts: Part[]) {
+    /** A queued message sent into the reply leaves the queue as its part is saved, as in `start`. */
+    append: db.transaction((id: number, parts: Part[], queuedId?: number) => {
+      if (queuedId !== undefined) db.prepare("DELETE FROM queuedMessages WHERE id = ?").run(queuedId);
       db.prepare("INSERT INTO turnChunks (turnId,parts) VALUES (?,?)").run(id, JSON.stringify(parts));
-    },
+    }),
     history(chatId: number, currentSessionOnly = false): Turn[] {
       const after = currentSessionOnly
         ? db

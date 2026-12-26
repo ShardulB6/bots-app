@@ -309,13 +309,12 @@ it("sends a message into the running Codex turn, and leaves it when Codex refuse
   let steer!: Steer;
   const run = start({ onSteerable: (s) => (steer = s) });
   run.say({ id: "thread", result: { thread: { id: "id" } } });
-  await run.until({ id: "turn" });
+  const { clientUserMessageId } = (await run.until({ id: "turn" })).params;
+  const item = (item: object, method = "item/completed") =>
+    run.say({ method, params: { threadId: "id", turnId: "t1", item } });
   expect(steer).toBeUndefined();
-  run.say({ id: "turn", result: { turn: { id: "t1" } } });
+  item({ type: "userMessage", id: "0", clientId: clientUserMessageId }, "item/started");
   await vi.waitFor(() => expect(steer).toBeDefined());
-  const item = (item: object) =>
-    run.say({ method: "item/completed", params: { threadId: "id", item } });
-  item({ type: "userMessage", id: "0", clientId: null });
   item({ type: "agentMessage", id: "1", text: "First." });
   steer({ id: "a", text: "Also this" });
   expect((await run.until({ method: "turn/steer" })).params).toEqual({
@@ -326,7 +325,7 @@ it("sends a message into the running Codex turn, and leaves it when Codex refuse
   });
   run.say({ id: "steer", result: { turnId: "t1" } });
   for (const method of ["item/started", "item/completed"])
-    run.say({ method, params: { threadId: "id", item: { type: "userMessage", id: "2", clientId: "a" } } });
+    item({ type: "userMessage", id: "2", clientId: "a" }, method);
   item({ type: "agentMessage", id: "3", text: "Second." });
   steer({ id: "b", text: "Too late" });
   run.say({ id: "steer", error: { code: -32600, message: "no active turn to steer" } });
@@ -336,4 +335,16 @@ it("sends a message into the running Codex turn, and leaves it when Codex refuse
     { type: "steered", id: "a" },
     { type: "text", text: "Second." },
   ]);
+});
+
+it("does not offer to send into a turn when Codex leaves out message IDs", async () => {
+  const onSteerable = vi.fn();
+  const run = start({ onSteerable });
+  run.say({ id: "thread", result: { thread: { id: "id" } } });
+  await run.until({ id: "turn" });
+  run.say({ id: "turn", result: { turn: { id: "t1" } } });
+  const item = { type: "userMessage", id: "0" };
+  run.say({ method: "item/started", params: { threadId: "id", turnId: "t1", item } });
+  await run.finish();
+  expect(onSteerable).not.toHaveBeenCalled();
 });

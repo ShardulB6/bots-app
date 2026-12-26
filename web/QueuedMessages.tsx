@@ -74,7 +74,8 @@ export function QueuedMessages({
                     className="icon-button"
                     aria-label="Edit queued message"
                     title="Edit"
-                    disabled={busy}
+                    // Switching would drop the changes in the composer.
+                    disabled={busy || editing !== undefined}
                     onClick={() => edit(message)}
                   >
                     <Icon name="pencil" />

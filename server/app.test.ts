@@ -1,6 +1,6 @@
 import { executorDraft } from "../web/market/mcpServerForm.ts";
 import Database from "better-sqlite3";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -1674,10 +1674,13 @@ it("sends a queued message into the running reply, and keeps it if the agent nev
   const [{ id, text }] = steer.mock.lastCall!;
   expect(text).toBe("three");
   // It stays in the queue, unchanged, until the agent reads it.
-  expect((await queue()).messages).toEqual([two, { ...three, sending: true }]);
+  expect((await queue()).messages).toEqual([{ ...three, sending: true }, two]);
   expect((await post(`/${bot.id}/queue/${three.id}/edit`, { prompt: "x" })).status).toBe(409);
   expect((await post(`/${bot.id}/queue/${three.id}/remove`)).status).toBe(409);
+  // It moves from the queue to the reply in one step, so a crash can't leave it in both.
+  const append = vi.spyOn(db, "append");
   emit({ type: "steered", id });
+  expect(append.mock.lastCall![2]).toBe(three.id);
   emit({ type: "text", text: "After." });
   expect((await queue()).messages).toEqual([two]);
   expect(db.history(db.currentChat(bot.id)!.id)[0].parts).toEqual([
@@ -1685,12 +1688,18 @@ it("sends a queued message into the running reply, and keeps it if the agent nev
     { type: "message", text: "three" },
   ]);
 
-  // The reply ends before the agent reads "four", so it goes next, ahead of "two".
+  // The reply ends before the agent reads "five" and "four", so they go next, ahead of "two".
   await send("four");
-  await sendNow(db.queued(bot.id)[1].id);
-  hold();
-  finish();
-  await vi.waitFor(() => expect(history().map((t) => t.prompt)).toEqual(["one", "four"]));
+  await send("five");
+  const [, four, five] = db.queued(bot.id);
+  await sendNow(five.id);
+  await sendNow(four.id);
+  for (const prompts of [["one", "five"], ["one", "five", "four"]]) {
+    hold();
+    finish();
+    await vi.waitFor(() => expect(history().map((t) => t.prompt)).toEqual(prompts));
+    expect((await queue()).messages.at(-1)).toEqual(two);
+  }
   expect(history()[0].parts.at(-1)).toEqual({ type: "text", text: "After." });
 
   // Stop and failures keep an unread message too.
@@ -1700,7 +1709,7 @@ it("sends a queued message into the running reply, and keeps it if the agent nev
   await vi.waitFor(() => expect(history().at(-1)!.status).toBe("stopped"));
   expect(await queue()).toEqual({ messages: [two], paused: true, canSteer: false });
   hold();
-  await send("five");
+  await send("six");
   request.onSteerable!(steer);
   await sendNow(two.id);
   finish(new Error("Offline"));
@@ -1757,6 +1766,25 @@ it("pauses the queue on Stop, failures and restarts until the user continues it"
     5000,
   );
   expect((await second.post(`/${bot.id}/queue/resume`)).status).toBe(404);
+
+  // A reply that fails before it reaches the agent pauses the queue too.
+  second.run.mockImplementationOnce(() => new Promise((resolve) => (exit = resolve)));
+  for (const prompt of ["a", "b", "c"]) await b.send(prompt);
+  await second.post(`/${bot.id}/stop`);
+  exit();
+  await vi.waitFor(() => expect(b.prompts().at(-1)).toBe("a: stopped"));
+  const notes = join(second.notesDir, bot.id + ".md");
+  rmSync(notes, { recursive: true, force: true });
+  mkdirSync(notes, { recursive: true });
+  await second.post(`/${bot.id}/queue/resume`);
+  await vi.waitFor(() => expect(b.prompts().at(-1)).toBe("b: error"));
+  expect(await b.queue()).toMatchObject({ messages: [{ prompt: "c" }], paused: true });
+  await b.send("d");
+  await vi.waitFor(() => expect(b.prompts().at(-1)).toBe("d: error"));
+  expect(await b.queue()).toMatchObject({ messages: [{ prompt: "c" }], paused: true });
+  rmSync(notes, { recursive: true });
+  await second.post(`/${bot.id}/queue/resume`);
+  await vi.waitFor(() => expect(b.prompts().at(-1)).toBe("c: done"), 3000);
 
   // Deleting a bot deletes what it still had queued.
   await b.send("six");

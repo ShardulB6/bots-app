@@ -83,6 +83,13 @@ export function createApp(
   >();
   // Bots whose queued messages wait for me: after Stop, a failed reply, or a restart.
   const held = new Set(db.bots().map((bot) => bot.id));
+  // Messages I asked to send now, in the order I asked. They stay ahead of the rest.
+  const asked = new Set<number>();
+  function queued(botId: string) {
+    const order = [...asked];
+    const rank = ({ id }: QueuedMessage) => (asked.has(id) ? order.indexOf(id) : order.length);
+    return db.queued(botId).sort((a, b) => rank(a) - rank(b));
+  }
   const isSending = (botId: string, id: number) =>
     [...(running.get(botId)?.unread.values() ?? [])].some((message) => message.id === id);
   const canSteer = (botId: string) => {
@@ -90,9 +97,9 @@ export function createApp(
     return !!active?.steer && !active.controller.signal.aborted;
   };
   const queue = (botId: string): Queue => ({
-    messages: db
-      .queued(botId)
-      .map((message) => (isSending(botId, message.id) ? { ...message, sending: true } : message)),
+    messages: queued(botId).map((message) =>
+      isSending(botId, message.id) ? { ...message, sending: true } : message,
+    ),
     paused: held.has(botId),
     canSteer: canSteer(botId),
   });
@@ -690,7 +697,7 @@ export function createApp(
     const bot = db.bots().find((b) => b.id === c.req.param("id"));
     if (!bot) return c.json({ error: "Bot not found." }, 404);
     const active = running.get(bot.id);
-    const messages = db.queued(bot.id);
+    const messages = queued(bot.id);
     const next =
       body?.messageId === undefined ? messages[0] : messages.find((m) => m.id === body.messageId);
     if (!next) return c.json({ error: "This message is no longer in the queue." }, 404);
@@ -700,6 +707,7 @@ export function createApp(
       if (!isSending(bot.id, next.id)) {
         const uuid = crypto.randomUUID();
         active.unread.set(uuid, next);
+        asked.add(next.id);
         active.steer({ id: uuid, text: next.prompt });
         held.delete(bot.id);
         queueChanged(bot.id);
@@ -764,10 +772,12 @@ export function createApp(
   function sendQueued(botId: string, message: QueuedMessage) {
     const bots = db.bots();
     const bot = bots.find((b) => b.id === botId)!;
+    // Do this first: a reply can fail, and pause the queue again, before startReply returns.
+    held.delete(botId);
     const started = startReply(bots, bot, message.prompt, undefined, undefined, false, message.id);
     // Keep a message that cannot start, such as when a group has no lead.
     if ("error" in started) held.add(botId);
-    else held.delete(botId);
+    else asked.delete(message.id);
     queueChanged(botId);
     return started;
   }
@@ -824,10 +834,11 @@ export function createApp(
     // Persist and stream just the new parts. The final save compacts them once.
     let batch: Part[] = [];
     let pending: NodeJS.Timeout | undefined;
-    function flush() {
+    function flush(queuedId?: number) {
+      clearTimeout(pending);
       pending = undefined;
       if (turn.status === "running") {
-        db.append(turn.id, batch);
+        db.append(turn.id, batch, queuedId);
         publish(bot.id, { delta: { id: turn.id, parts: batch } });
         batch = [];
       } else {
@@ -875,7 +886,7 @@ export function createApp(
         const add = (part: Part) => {
           appendPart(turn.parts, part);
           appendPart(batch, part);
-          pending ??= setTimeout(flush, 40);
+          pending ??= setTimeout(() => flush(), 40);
         };
         await provider.run(
           {
@@ -910,10 +921,8 @@ export function createApp(
               if (!message) return;
               active.unread.delete(event.id);
               add({ type: "message", text: message.prompt });
-              // Save it in the reply before it leaves the queue.
-              clearTimeout(pending);
-              flush();
-              db.removeQueued(bot.id, message.id);
+              flush(message.id);
+              asked.delete(message.id);
               queueChanged(bot.id);
             } else add(event);
           },
@@ -948,15 +957,11 @@ export function createApp(
       // A CLI can exit while a permission request or a delegated turn is outstanding.
       controller.abort();
       updates.emit("activity");
-      clearTimeout(pending);
       flush();
       if (!closing) {
         // The next message would likely fail the same way, so wait for me instead.
         if (turn.status === "error") held.add(bot.id);
-        const queued = db.queued(bot.id);
-        // One the agent didn't get to read goes first, because I asked to send it now.
-        const [unread] = active.unread.values();
-        const next = queued.find((message) => message.id === unread?.id) ?? queued[0];
+        const [next] = queued(bot.id);
         if (next && !held.has(bot.id)) sendQueued(bot.id, next);
         else if (next) queueChanged(bot.id);
       }
@@ -973,13 +978,16 @@ export function createApp(
     const bots = db.bots();
     const bot = bots.find((b) => b.id === id);
     if (!bot) return c.json({ error: "Bot not found." }, 404);
+    // Sending a message also continues a paused queue, unless the reply fails or can't start.
+    const wasHeld = held.delete(id);
     if (running.has(id)) db.enqueue(id, prompt);
     else {
       const started = startReply(bots, bot, prompt);
-      if ("error" in started) return c.json({ error: started.error }, 409);
+      if ("error" in started) {
+        if (wasHeld) held.add(id);
+        return c.json({ error: started.error }, 409);
+      }
     }
-    // Sending a message also continues a paused queue.
-    held.delete(id);
     if (db.queued(id).length) queueChanged(id);
     return c.body(null, 202);
   });

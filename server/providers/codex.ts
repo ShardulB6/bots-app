@@ -47,6 +47,7 @@ export function codexStream(
   const seen = new Set<string>();
   const messages = new Map<string, string>();
   const edits = new Map<string, unknown>();
+  const promptId = crypto.randomUUID();
   const unread = new Set<string>();
 
   function text(id: string, part: string) {
@@ -167,22 +168,8 @@ export function codexStream(
         thread = result.thread.id;
         emit({ type: "session", id: thread });
         const input = [{ type: "text", text: turn.prompt, text_elements: [] }];
-        respond({ id: "turn", method: "turn/start", params: { threadId: thread, input } });
-      } else if (id === "turn") {
-        turn.onSteerable?.((message) => {
-          if (complete) return;
-          unread.add(message.id);
-          respond({
-            id: "steer",
-            method: "turn/steer",
-            params: {
-              threadId: thread,
-              expectedTurnId: result.turn.id,
-              clientUserMessageId: message.id,
-              input: [{ type: "text", text: message.text, text_elements: [] }],
-            },
-          });
-        });
+        const params = { threadId: thread, clientUserMessageId: promptId, input };
+        respond({ id: "turn", method: "turn/start", params });
       }
       const item = params?.item;
       if (item?.type === "fileChange") edits.set(item.id, item.changes);
@@ -196,6 +183,23 @@ export function codexStream(
           if (method === "item/completed") emit({ type: "notice", notice: "summarized" });
           lastMessage = undefined;
         } else if (item.type === "userMessage") {
+          // Older versions take messages but leave out their IDs, so one that was read would look
+          // unread and be sent twice. Wait for the prompt to come back with its ID.
+          if (item.clientId === promptId && method === "item/started")
+            turn.onSteerable?.((message) => {
+              if (complete) return;
+              unread.add(message.id);
+              respond({
+                id: "steer",
+                method: "turn/steer",
+                params: {
+                  threadId: thread,
+                  expectedTurnId: params.turnId,
+                  clientUserMessageId: message.id,
+                  input: [{ type: "text", text: message.text, text_elements: [] }],
+                },
+              });
+            });
           if (!unread.delete(item.clientId)) return;
           lastMessage = undefined;
           emit({ type: "steered", id: item.clientId });
