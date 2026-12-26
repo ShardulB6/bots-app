@@ -1625,7 +1625,6 @@ it("queues messages while a bot replies and sends them in order", async () => {
   expect((await post(path + three.id + "/remove")).status).toBe(204);
   const other = await create("Beta");
   expect((await post(`/${other.id}/queue/${two.id}/remove`)).status).toBe(404);
-  expect((await post(path + "resume", { messageId: two.id })).status).toBe(409);
 
   const history = () => db.history(db.currentChat(bot.id)!.id);
   await vi.waitFor(() => expect(history().map((t) => t.status)).toEqual(["done", "done", "done"]), 5000);
@@ -1637,6 +1636,77 @@ it("queues messages while a bot replies and sends them in order", async () => {
   const snapshot: Snapshot = await (await app.request("/api/snapshot?bot=" + bot.id)).json();
   expect(snapshot.queue.messages).toEqual([]);
 }, 15_000);
+
+it("sends a queued message into the running reply, and keeps it if the agent never reads it", async () => {
+  const { app, post, create, db, run } = start();
+  const bot = await create();
+  const send = (prompt: string) => post(`/${bot.id}/messages`, { prompt });
+  const sendNow = (messageId: number) => post(`/${bot.id}/queue/resume`, { messageId });
+  const queue = async () =>
+    ((await (await app.request("/api/snapshot?bot=" + bot.id)).json()) as Snapshot).queue;
+  const history = () => db.history(db.currentChat(bot.id)!.id);
+  let request!: Parameters<typeof fake.run>[0];
+  let emit!: Parameters<typeof fake.run>[1];
+  let finish!: (error?: Error) => void;
+  const steer = vi.fn();
+  // Runs until the test ends it.
+  const hold = () =>
+    run.mockImplementationOnce((r, e, signal) => {
+      [request, emit] = [r, e];
+      return new Promise((resolve, reject) => {
+        finish = (error) => (error ? reject(error) : resolve());
+        signal.addEventListener("abort", () => reject(signal.reason));
+      });
+    });
+
+  hold();
+  for (const prompt of ["one", "two", "three"]) await send(prompt);
+  const [two, three] = db.queued(bot.id);
+  // Not every agent can take a message mid-reply.
+  expect((await queue()).canSteer).toBe(false);
+  expect((await sendNow(three.id)).status).toBe(409);
+  request.onSteerable!(steer);
+  expect((await queue()).canSteer).toBe(true);
+
+  emit({ type: "text", text: "Before." });
+  for (let i = 0; i < 2; i++) expect((await sendNow(three.id)).status).toBe(204);
+  expect(steer).toHaveBeenCalledTimes(1);
+  const [{ id, text }] = steer.mock.lastCall!;
+  expect(text).toBe("three");
+  // It stays in the queue, unchanged, until the agent reads it.
+  expect((await queue()).messages).toEqual([two, { ...three, sending: true }]);
+  expect((await post(`/${bot.id}/queue/${three.id}/edit`, { prompt: "x" })).status).toBe(409);
+  expect((await post(`/${bot.id}/queue/${three.id}/remove`)).status).toBe(409);
+  emit({ type: "steered", id });
+  emit({ type: "text", text: "After." });
+  expect((await queue()).messages).toEqual([two]);
+  expect(db.history(db.currentChat(bot.id)!.id)[0].parts).toEqual([
+    { type: "text", text: "Before." },
+    { type: "message", text: "three" },
+  ]);
+
+  // The reply ends before the agent reads "four", so it goes next, ahead of "two".
+  await send("four");
+  await sendNow(db.queued(bot.id)[1].id);
+  hold();
+  finish();
+  await vi.waitFor(() => expect(history().map((t) => t.prompt)).toEqual(["one", "four"]));
+  expect(history()[0].parts.at(-1)).toEqual({ type: "text", text: "After." });
+
+  // Stop and failures keep an unread message too.
+  request.onSteerable!(steer);
+  await sendNow(two.id);
+  await post(`/${bot.id}/stop`);
+  await vi.waitFor(() => expect(history().at(-1)!.status).toBe("stopped"));
+  expect(await queue()).toEqual({ messages: [two], paused: true, canSteer: false });
+  hold();
+  await send("five");
+  request.onSteerable!(steer);
+  await sendNow(two.id);
+  finish(new Error("Offline"));
+  await vi.waitFor(() => expect(history().at(-1)!.status).toBe("error"));
+  expect(await queue()).toEqual({ messages: [two], paused: true, canSteer: false });
+});
 
 it("pauses the queue on Stop, failures and restarts until the user continues it", async () => {
   const filename = join(tempDirectory(), "chat.sqlite");

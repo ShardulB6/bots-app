@@ -44,6 +44,8 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
    A message sent while the bot is working is queued at the end of the chat and
    sent when its turn comes. I can edit or remove it until then. Stop, a failed
    reply or a restart pauses the queue until I resume it or send a message.
+   "Send now" puts a queued message into the reply that is running (Claude Code
+   and Codex), or starts a reply with it while the queue is paused.
 3. **Tabs** — open chats appear as tabs across the top and survive a reload.
 4. **Bot settings** — edit name, role, provider and model, avatar, location (project/folder),
    and notes. Deleting a bot deletes all its chats for good.

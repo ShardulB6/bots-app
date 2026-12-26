@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { expect, it, vi } from "vitest";
 import { codex, codexStream } from "./codex.ts";
-import { SessionUnavailable, type ProviderEvent, type TurnRequest } from "./provider.ts";
+import { SessionUnavailable, type ProviderEvent, type Steer, type TurnRequest } from "./provider.ts";
 
 const { spawn, execFile } = vi.hoisted(() => ({ spawn: vi.fn(), execFile: vi.fn() }));
 vi.mock("node:child_process", () => ({ spawn, execFile }));
@@ -303,4 +303,37 @@ it("reports once when Codex summarizes the thread", async () => {
   run.say({ method: "item/completed", params: { threadId: "sub-agent", item } });
   await run.finish();
   expect(run.events.slice(1)).toEqual([{ type: "notice", notice: "summarized" }]);
+});
+
+it("sends a message into the running Codex turn, and leaves it when Codex refuses", async () => {
+  let steer!: Steer;
+  const run = start({ onSteerable: (s) => (steer = s) });
+  run.say({ id: "thread", result: { thread: { id: "id" } } });
+  await run.until({ id: "turn" });
+  expect(steer).toBeUndefined();
+  run.say({ id: "turn", result: { turn: { id: "t1" } } });
+  await vi.waitFor(() => expect(steer).toBeDefined());
+  const item = (item: object) =>
+    run.say({ method: "item/completed", params: { threadId: "id", item } });
+  item({ type: "userMessage", id: "0", clientId: null });
+  item({ type: "agentMessage", id: "1", text: "First." });
+  steer({ id: "a", text: "Also this" });
+  expect((await run.until({ method: "turn/steer" })).params).toEqual({
+    threadId: "id",
+    expectedTurnId: "t1",
+    clientUserMessageId: "a",
+    input: [{ type: "text", text: "Also this", text_elements: [] }],
+  });
+  run.say({ id: "steer", result: { turnId: "t1" } });
+  for (const method of ["item/started", "item/completed"])
+    run.say({ method, params: { threadId: "id", item: { type: "userMessage", id: "2", clientId: "a" } } });
+  item({ type: "agentMessage", id: "3", text: "Second." });
+  steer({ id: "b", text: "Too late" });
+  run.say({ id: "steer", error: { code: -32600, message: "no active turn to steer" } });
+  await run.finish();
+  expect(run.events.slice(1)).toEqual([
+    { type: "text", text: "First." },
+    { type: "steered", id: "a" },
+    { type: "text", text: "Second." },
+  ]);
 });

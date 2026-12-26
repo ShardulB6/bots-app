@@ -71,6 +71,8 @@ export function botRemoval(bots: ChatBot[], bot: ChatBot) {
 export type Part =
   | { type: "text"; text: string }
   | { type: "tool"; name: string; input: unknown }
+  /** What I sent into the reply while it was running. */
+  | { type: "message"; text: string }
   /** What happened to the bot's memory of this chat. The transcript itself never changes. */
   | { type: "notice"; notice: "summarized" | "recap" };
 
@@ -88,11 +90,15 @@ export interface Turn {
 export interface QueuedMessage {
   id: number;
   prompt: string;
+  /** Handed to the running reply, but the agent hasn't read it yet. */
+  sending?: boolean;
 }
 export interface Queue {
   messages: QueuedMessage[];
   /** After Stop, a failed reply or a restart, nothing is sent until I resume or send a message. */
   paused: boolean;
+  /** The running reply can take a message now. */
+  canSteer?: boolean;
 }
 
 export type HistoryEvent =

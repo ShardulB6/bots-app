@@ -11,6 +11,7 @@ export function QueuedMessages({
   editing,
   busy,
   canSend,
+  working,
   send,
   edit,
   cancelEdit,
@@ -20,6 +21,7 @@ export function QueuedMessages({
   editing?: number;
   busy: boolean;
   canSend: boolean;
+  working: boolean;
   send: (message: QueuedMessage) => void;
   edit: (message: QueuedMessage) => void;
   cancelEdit: () => void;
@@ -51,11 +53,16 @@ export function QueuedMessages({
                     Cancel
                   </button>
                 </>
+              ) : message.sending ? (
+                <span className="px-2 py-1" title="The bot reads it when its current step ends">
+                  Sending…
+                </span>
               ) : (
                 <>
                   {canSend && (
                     <button
                       className="flex items-center gap-1 rounded-md px-2 py-1 enabled:hover:bg-stone-100"
+                      title={working ? "Send into the current reply" : "Start a reply with this message"}
                       disabled={busy}
                       onClick={() => send(message)}
                     >

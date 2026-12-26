@@ -15,6 +15,7 @@ import {
   scheduleLabel,
   type ChatBot,
   type ChatEvent,
+  type Queue,
   type QueuedMessage,
   type Turn,
 } from "../shared/chat.ts";
@@ -28,7 +29,7 @@ import { recap, searchHistory } from "./history.ts";
 import { botNotes, InvalidNotes } from "./notes.ts";
 import { nextRun, parseSchedule } from "./schedules.ts";
 import { acp } from "./providers/acp.ts";
-import { SessionUnavailable, type Provider } from "./providers/provider.ts";
+import { SessionUnavailable, type Provider, type Steer } from "./providers/provider.ts";
 
 function isDirectory(path: string) {
   try {
@@ -74,11 +75,27 @@ export function createApp(
       bot: ChatBot;
       speaker: Bot;
       scheduled: boolean;
+      /** Set once the agent can take messages during this reply. */
+      steer?: Steer;
+      /** Queued messages it was given but hasn't read, by the ID the agent knows them by. */
+      unread: Map<string, QueuedMessage>;
     }
   >();
   // Bots whose queued messages wait for me: after Stop, a failed reply, or a restart.
   const held = new Set(db.bots().map((bot) => bot.id));
-  const queue = (botId: string) => ({ messages: db.queued(botId), paused: held.has(botId) });
+  const isSending = (botId: string, id: number) =>
+    [...(running.get(botId)?.unread.values() ?? [])].some((message) => message.id === id);
+  const canSteer = (botId: string) => {
+    const active = running.get(botId);
+    return !!active?.steer && !active.controller.signal.aborted;
+  };
+  const queue = (botId: string): Queue => ({
+    messages: db
+      .queued(botId)
+      .map((message) => (isSending(botId, message.id) ? { ...message, sending: true } : message)),
+    paused: held.has(botId),
+    canSteer: canSteer(botId),
+  });
   const approvals = new Map<
     string,
     { request: Approval; finish: (allow: boolean) => void; remember?: () => void }
@@ -662,8 +679,8 @@ export function createApp(
     const active = running.get(id);
     if (active) {
       // Pause now, so a message sent while the agent winds down can already continue the queue.
-      hold(id);
       active.controller.abort();
+      hold(id);
     }
     return c.body(null, 204);
   });
@@ -672,13 +689,22 @@ export function createApp(
     const body = await c.req.json<Record<string, unknown>>().catch(() => null);
     const bot = db.bots().find((b) => b.id === c.req.param("id"));
     if (!bot) return c.json({ error: "Bot not found." }, 404);
-    if (body?.messageId !== undefined && running.has(bot.id))
-      return c.json({ error: `${bot.name} is already replying.` }, 409);
+    const active = running.get(bot.id);
     const messages = db.queued(bot.id);
     const next =
       body?.messageId === undefined ? messages[0] : messages.find((m) => m.id === body.messageId);
     if (!next) return c.json({ error: "This message is no longer in the queue." }, 404);
-    if (running.has(bot.id)) {
+    if (active && body?.messageId !== undefined) {
+      if (!active.steer || !canSteer(bot.id))
+        return c.json({ error: `${bot.name} can’t take a message during this reply.` }, 409);
+      if (!isSending(bot.id, next.id)) {
+        const uuid = crypto.randomUUID();
+        active.unread.set(uuid, next);
+        active.steer({ id: uuid, text: next.prompt });
+        held.delete(bot.id);
+        queueChanged(bot.id);
+      }
+    } else if (active) {
       // The current reply sends the next message when it ends.
       held.delete(bot.id);
       queueChanged(bot.id);
@@ -693,6 +719,8 @@ export function createApp(
     const body = await c.req.json<Record<string, unknown>>().catch(() => null);
     const prompt = field(body?.prompt);
     if (action === "edit" && !prompt) return c.json({ error: "Enter a message." }, 400);
+    if (isSending(id, Number(messageId)))
+      return c.json({ error: "This message is already being sent." }, 409);
     const found =
       action === "edit"
         ? db.editQueued(id, Number(messageId), prompt)
@@ -777,12 +805,20 @@ export function createApp(
     const turn = db.start(chat.id, prompt, sender, queuedId);
     const controller = new AbortController();
     const stop = () => {
-      hold(bot.id);
       controller.abort();
+      hold(bot.id);
     };
     parent?.addEventListener("abort", stop, { once: true });
     const token = crypto.randomUUID();
-    running.set(bot.id, { controller, token, bot, speaker, scheduled });
+    const active: NonNullable<ReturnType<typeof running.get>> = {
+      controller,
+      token,
+      bot,
+      speaker,
+      scheduled,
+      unread: new Map(),
+    };
+    running.set(bot.id, active);
     updates.emit("activity");
     publish(bot.id, { turn });
     // Persist and stream just the new parts. The final save compacts them once.
@@ -854,6 +890,10 @@ export function createApp(
             mcpUrl: `http://127.0.0.1:${port}/api/mcp/${token}`,
             sessionId,
             recap: recent,
+            onSteerable: (steer) => {
+              active.steer = steer;
+              if (db.queued(bot.id).length) queueChanged(bot.id);
+            },
             prompt: context ? `${context}\n\n${turn.prompt}` : turn.prompt,
           },
           (event) => {
@@ -865,7 +905,17 @@ export function createApp(
               return;
             }
             answered();
-            add(event);
+            if (event.type === "steered") {
+              const message = active.unread.get(event.id);
+              if (!message) return;
+              active.unread.delete(event.id);
+              add({ type: "message", text: message.prompt });
+              // Save it in the reply before it leaves the queue.
+              clearTimeout(pending);
+              flush();
+              db.removeQueued(bot.id, message.id);
+              queueChanged(bot.id);
+            } else add(event);
           },
           controller.signal,
         );
@@ -902,9 +952,13 @@ export function createApp(
       flush();
       if (!closing) {
         // The next message would likely fail the same way, so wait for me instead.
-        if (turn.status === "error") hold(bot.id);
-        const [next] = db.queued(bot.id);
+        if (turn.status === "error") held.add(bot.id);
+        const queued = db.queued(bot.id);
+        // One the agent didn't get to read goes first, because I asked to send it now.
+        const [unread] = active.unread.values();
+        const next = queued.find((message) => message.id === unread?.id) ?? queued[0];
         if (next && !held.has(bot.id)) sendQueued(bot.id, next);
+        else if (next) queueChanged(bot.id);
       }
       if (closing && !running.size) db.close();
     }

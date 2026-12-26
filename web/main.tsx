@@ -108,6 +108,13 @@ function Messages({
               {turn.parts.map((part, i) =>
                 part.type === "text" ? (
                   <Reply key={i} text={part.text} />
+                ) : part.type === "message" ? (
+                  <div
+                    key={i}
+                    className="my-6 ml-auto w-fit max-w-[86%] rounded-2xl bg-stone-100 px-4 py-2.5 whitespace-pre-wrap"
+                  >
+                    {part.text}
+                  </div>
                 ) : part.type === "notice" ? (
                   <Notice key={i} notice={part.notice} />
                 ) : (
@@ -533,7 +540,8 @@ function Chat({
                 queue={queue}
                 editing={editing?.id}
                 busy={busy || !online}
-                canSend={queue.paused && !working}
+                canSend={working ? !!queue.canSteer : queue.paused}
+                working={working}
                 send={({ id }) => action("queue/resume", { messageId: id })}
                 edit={({ id, prompt }) => {
                   setEditing({ id, original: prompt, text: prompt });
