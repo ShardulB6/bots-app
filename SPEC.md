@@ -41,6 +41,9 @@ One person (me) on one computer, opening `http://localhost:4321` in a browser.
    Nothing else lives in the sidebar (no loose threads, no inbox).
 2. **Chat** — messages streaming in, tool calls shown collapsed, a composer, a
    stop button. The bot's avatar animates only while it's working.
+   A message sent while the bot is working is queued at the end of the chat and
+   sent when its turn comes. I can edit or remove it until then. Stop, a failed
+   reply or a restart pauses the queue until I resume it or send a message.
 3. **Tabs** — open chats appear as tabs across the top and survive a reload.
 4. **Bot settings** — edit name, role, provider and model, avatar, location (project/folder),
    and notes. Deleting a bot deletes all its chats for good.

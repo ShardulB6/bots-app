@@ -15,6 +15,8 @@ import {
   scheduleLabel,
   type ChatBot,
   type ChatEvent,
+  type QueuedMessage,
+  type Turn,
 } from "../shared/chat.ts";
 import { marketServer, serversFor } from "../shared/market.ts";
 import type { McpServerDraft } from "../web/market/mcpServerForm.ts";
@@ -74,6 +76,9 @@ export function createApp(
       scheduled: boolean;
     }
   >();
+  // Bots whose queued messages wait for me: after Stop, a failed reply, or a restart.
+  const held = new Set(db.bots().map((bot) => bot.id));
+  const queue = (botId: string) => ({ messages: db.queued(botId), paused: held.has(botId) });
   const approvals = new Map<
     string,
     { request: Approval; finish: (allow: boolean) => void; remember?: () => void }
@@ -610,12 +615,22 @@ export function createApp(
   function publish(botId: string, event: ChatEvent) {
     updates.emit("live", { version: ++version, botId, event });
   }
+  const queueChanged = (botId: string) => publish(botId, { queue: queue(botId) });
+  function hold(botId: string) {
+    held.add(botId);
+    if (db.queued(botId).length) queueChanged(botId);
+  }
   updates.on("activity", () => updates.emit("live", { version: ++version, activity: activity() }));
   app.get("/api/snapshot", (c) => {
     const id = c.req.query("bot");
     const chat = id && db.currentChat(id);
     if (id && !chat) return c.json({ error: "Bot not found." }, 404);
-    return c.json({ version, ...activity(), history: chat ? db.history(chat.id) : [] });
+    return c.json({
+      version,
+      ...activity(),
+      history: chat ? db.history(chat.id) : [],
+      queue: id ? queue(id) : { messages: [], paused: false },
+    });
   });
   app.get("/api/live", (c) =>
     streamSSE(c, async (stream) => {
@@ -643,7 +658,47 @@ export function createApp(
   });
 
   app.post("/api/bots/:id/stop", (c) => {
-    running.get(c.req.param("id"))?.controller.abort();
+    const id = c.req.param("id");
+    const active = running.get(id);
+    if (active) {
+      // Pause now, so a message sent while the agent winds down can already continue the queue.
+      hold(id);
+      active.controller.abort();
+    }
+    return c.body(null, 204);
+  });
+
+  app.post("/api/bots/:id/queue/resume", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const bot = db.bots().find((b) => b.id === c.req.param("id"));
+    if (!bot) return c.json({ error: "Bot not found." }, 404);
+    if (body?.messageId !== undefined && running.has(bot.id))
+      return c.json({ error: `${bot.name} is already replying.` }, 409);
+    const messages = db.queued(bot.id);
+    const next =
+      body?.messageId === undefined ? messages[0] : messages.find((m) => m.id === body.messageId);
+    if (!next) return c.json({ error: "This message is no longer in the queue." }, 404);
+    if (running.has(bot.id)) {
+      // The current reply sends the next message when it ends.
+      held.delete(bot.id);
+      queueChanged(bot.id);
+    } else {
+      const started = sendQueued(bot.id, next);
+      if ("error" in started) return c.json({ error: started.error }, 409);
+    }
+    return c.body(null, 204);
+  });
+  app.post("/api/bots/:id/queue/:messageId/:action{edit|remove}", async (c) => {
+    const { id, messageId, action } = c.req.param();
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const prompt = field(body?.prompt);
+    if (action === "edit" && !prompt) return c.json({ error: "Enter a message." }, 400);
+    const found =
+      action === "edit"
+        ? db.editQueued(id, Number(messageId), prompt)
+        : db.removeQueued(id, Number(messageId));
+    if (!found) return c.json({ error: "This message is no longer in the queue." }, 404);
+    queueChanged(id);
     return c.body(null, 204);
   });
 
@@ -678,6 +733,17 @@ export function createApp(
   const timer = setInterval(() => runDue(), 30_000);
   timer.unref();
 
+  function sendQueued(botId: string, message: QueuedMessage) {
+    const bots = db.bots();
+    const bot = bots.find((b) => b.id === botId)!;
+    const started = startReply(bots, bot, message.prompt, undefined, undefined, false, message.id);
+    // Keep a message that cannot start, such as when a group has no lead.
+    if ("error" in started) held.add(botId);
+    else held.delete(botId);
+    queueChanged(botId);
+    return started;
+  }
+
   function startReply(
     bots: ChatBot[],
     bot: ChatBot,
@@ -685,12 +751,16 @@ export function createApp(
     sender?: string,
     parent?: AbortSignal,
     scheduled = false,
+    queuedId?: number,
   ) {
     // A waiting caller is still running, so cycles fail here instead of deadlocking.
     if (running.has(bot.id)) return { error: `${bot.name} is already replying.` };
     const resolved = resolveSpeakingBot(bots, bot.id);
     if (!resolved) return { error: "This group has no available lead." };
-    return { done: reply(bot, resolved.speaker, botPrompt(bots, bot.id), prompt, sender, parent, scheduled) };
+    const identity = botPrompt(bots, bot.id);
+    return {
+      done: reply(bot, resolved.speaker, identity, prompt, sender, parent, scheduled, queuedId),
+    };
   }
 
   async function reply(
@@ -701,11 +771,15 @@ export function createApp(
     sender?: string,
     parent?: AbortSignal,
     scheduled = false,
-  ) {
+    queuedId?: number,
+  ): Promise<Turn> {
     const chat = db.currentChat(bot.id) ?? db.newChat(bot.id);
-    const turn = db.start(chat.id, prompt, sender);
+    const turn = db.start(chat.id, prompt, sender, queuedId);
     const controller = new AbortController();
-    const stop = () => controller.abort();
+    const stop = () => {
+      hold(bot.id);
+      controller.abort();
+    };
     parent?.addEventListener("abort", stop, { once: true });
     const token = crypto.randomUUID();
     running.set(bot.id, { controller, token, bot, speaker, scheduled });
@@ -826,6 +900,12 @@ export function createApp(
       updates.emit("activity");
       clearTimeout(pending);
       flush();
+      if (!closing) {
+        // The next message would likely fail the same way, so wait for me instead.
+        if (turn.status === "error") hold(bot.id);
+        const [next] = db.queued(bot.id);
+        if (next && !held.has(bot.id)) sendQueued(bot.id, next);
+      }
       if (closing && !running.size) db.close();
     }
     return turn;
@@ -839,8 +919,14 @@ export function createApp(
     const bots = db.bots();
     const bot = bots.find((b) => b.id === id);
     if (!bot) return c.json({ error: "Bot not found." }, 404);
-    const started = startReply(bots, bot, prompt);
-    if ("error" in started) return c.json({ error: started.error }, 409);
+    if (running.has(id)) db.enqueue(id, prompt);
+    else {
+      const started = startReply(bots, bot, prompt);
+      if ("error" in started) return c.json({ error: started.error }, 409);
+    }
+    // Sending a message also continues a paused queue.
+    held.delete(id);
+    if (db.queued(id).length) queueChanged(id);
     return c.body(null, 202);
   });
 

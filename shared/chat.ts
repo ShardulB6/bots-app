@@ -84,7 +84,22 @@ export interface Turn {
   error?: string;
 }
 
-export type ChatEvent = { history: Turn[] } | { turn: Turn } | { delta: { id: number; parts: Part[] } };
+/** A message sent while the bot was busy. It starts its own turn once its turn comes. */
+export interface QueuedMessage {
+  id: number;
+  prompt: string;
+}
+export interface Queue {
+  messages: QueuedMessage[];
+  /** After Stop, a failed reply or a restart, nothing is sent until I resume or send a message. */
+  paused: boolean;
+}
+
+export type HistoryEvent =
+  | { history: Turn[] }
+  | { turn: Turn }
+  | { delta: { id: number; parts: Part[] } };
+export type ChatEvent = HistoryEvent | { queue: Queue };
 
 export interface Approval {
   id: string;
@@ -117,7 +132,7 @@ export function appendPart(parts: Part[], part: Part) {
   else parts.push({ ...part });
 }
 
-export function applyUpdate(prev: Turn[], event: ChatEvent): Turn[] {
+export function applyUpdate(prev: Turn[], event: HistoryEvent): Turn[] {
   if ("history" in event) return event.history;
   const last = prev.at(-1);
   if ("turn" in event)
@@ -137,4 +152,5 @@ export type LiveUpdate = { version: number } & (
 export interface Snapshot extends Activity {
   version: number;
   history: Turn[];
+  queue: Queue;
 }
