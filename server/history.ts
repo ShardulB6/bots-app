@@ -7,7 +7,15 @@ const SEARCH_CHARS = 8_000;
 
 // Tool calls stay out: they can be huge, and the reply says what mattered.
 const replyText = (turn: Turn) =>
-  turn.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+  turn.parts
+    .flatMap((part) =>
+      part.type === "text"
+        ? [part.text]
+        : part.type === "message"
+          ? [`[User, during this reply: ${part.text}]`]
+          : [],
+    )
+    .join("\n");
 
 /** Shortens text to about `max` characters: around the first search word, or else keeping both ends. */
 function clip(text: string, max: number, words: string[] = []) {

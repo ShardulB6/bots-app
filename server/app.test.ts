@@ -1,6 +1,6 @@
 import { executorDraft } from "../web/market/mcpServerForm.ts";
 import Database from "better-sqlite3";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import {
   applyUpdate,
   type ChatBot,
   type ChatEvent,
+  type HistoryEvent,
   type Project,
   type Workspace,
   type LiveUpdate,
@@ -150,7 +151,8 @@ it("prevents overlapping turns and only stops the requested bot", async () => {
   const send = (bot: ChatBot) => post(`/${bot.id}/messages`, { prompt: "hello" });
   await send(a);
   await send(b);
-  expect((await send(a)).status).toBe(409);
+  expect((await send(a)).status).toBe(202);
+  expect(run).toHaveBeenCalledTimes(2);
   expect((await post(`/${a.id}/new`)).status).toBe(409);
   await post(`/${a.id}/stop`);
   expect(run.mock.calls[0][2].aborted).toBe(true);
@@ -1334,7 +1336,7 @@ it("continues a live snapshot with just the new text after a large tool call", a
   expect(next.event).toEqual({
     delta: { id: snapshot.history[0].id, parts: [{ type: "text", text: " world" }] },
   });
-  const updated = applyUpdate(snapshot.history, next.event);
+  const updated = applyUpdate(snapshot.history, next.event as HistoryEvent);
   expect(updated[0].parts[1]).toEqual({ type: "text", text: "hello world" });
   expect(snapshot.history[0].parts[1]).toEqual({ type: "text", text: "hello" });
   await post("/" + bot.id + "/stop");
@@ -1602,3 +1604,192 @@ it("refuses scheduled runs for agents that can act without asking", async () => 
     }),
   );
 });
+
+it("queues messages while a bot replies and sends them in order", async () => {
+  const { app, post, create, db, run, subscribe } = start();
+  const bot = await create();
+  const send = (prompt: string) => post(`/${bot.id}/messages`, { prompt });
+  const path = `/${bot.id}/queue/`;
+  const read = await subscribe(bot.id);
+  await read();
+  for (const prompt of ["one", "two", "three", "four"]) expect((await send(prompt)).status).toBe(202);
+  expect(run).toHaveBeenCalledTimes(1);
+  let event: ChatEvent;
+  do event = await read();
+  while (!("queue" in event));
+  expect(event.queue).toMatchObject({ messages: [{ prompt: "two" }], paused: false });
+
+  const [two, three] = db.queued(bot.id);
+  expect((await post(path + two.id + "/edit", { prompt: " " })).status).toBe(400);
+  expect((await post(path + two.id + "/edit", { prompt: "two, edited" })).status).toBe(204);
+  expect((await post(path + three.id + "/remove")).status).toBe(204);
+  const other = await create("Beta");
+  expect((await post(`/${other.id}/queue/${two.id}/remove`)).status).toBe(404);
+
+  const history = () => db.history(db.currentChat(bot.id)!.id);
+  await vi.waitFor(() => expect(history().map((t) => t.status)).toEqual(["done", "done", "done"]), 5000);
+  expect(history().map((t) => t.prompt)).toEqual(["one", "two, edited", "four"]);
+  expect(run.mock.calls[1][0].sessionId).toBe(db.currentChat(bot.id)!.sessionId);
+  expect(db.queued(bot.id)).toEqual([]);
+  // A late change must not look like it worked.
+  expect((await post(path + two.id + "/edit", { prompt: "late" })).status).toBe(404);
+  const snapshot: Snapshot = await (await app.request("/api/snapshot?bot=" + bot.id)).json();
+  expect(snapshot.queue.messages).toEqual([]);
+}, 15_000);
+
+it("sends a queued message into the running reply, and keeps it if the agent never reads it", async () => {
+  const { app, post, create, db, run } = start();
+  const bot = await create();
+  const send = (prompt: string) => post(`/${bot.id}/messages`, { prompt });
+  const sendNow = (messageId: number) => post(`/${bot.id}/queue/resume`, { messageId });
+  const queue = async () =>
+    ((await (await app.request("/api/snapshot?bot=" + bot.id)).json()) as Snapshot).queue;
+  const history = () => db.history(db.currentChat(bot.id)!.id);
+  let request!: Parameters<typeof fake.run>[0];
+  let emit!: Parameters<typeof fake.run>[1];
+  let finish!: (error?: Error) => void;
+  const steer = vi.fn();
+  // Runs until the test ends it.
+  const hold = () =>
+    run.mockImplementationOnce((r, e, signal) => {
+      [request, emit] = [r, e];
+      return new Promise((resolve, reject) => {
+        finish = (error) => (error ? reject(error) : resolve());
+        signal.addEventListener("abort", () => reject(signal.reason));
+      });
+    });
+
+  hold();
+  for (const prompt of ["one", "two", "three"]) await send(prompt);
+  const [two, three] = db.queued(bot.id);
+  // Not every agent can take a message mid-reply.
+  expect((await queue()).canSteer).toBe(false);
+  expect((await sendNow(three.id)).status).toBe(409);
+  request.onSteerable!(steer);
+  expect((await queue()).canSteer).toBe(true);
+
+  emit({ type: "text", text: "Before." });
+  for (let i = 0; i < 2; i++) expect((await sendNow(three.id)).status).toBe(204);
+  expect(steer).toHaveBeenCalledTimes(1);
+  const [{ id, text }] = steer.mock.lastCall!;
+  expect(text).toBe("three");
+  // It stays in the queue, unchanged, until the agent reads it.
+  expect((await queue()).messages).toEqual([{ ...three, sending: true }, two]);
+  expect((await post(`/${bot.id}/queue/${three.id}/edit`, { prompt: "x" })).status).toBe(409);
+  expect((await post(`/${bot.id}/queue/${three.id}/remove`)).status).toBe(409);
+  // It moves from the queue to the reply in one step, so a crash can't leave it in both.
+  const append = vi.spyOn(db, "append");
+  emit({ type: "steered", id });
+  expect(append.mock.lastCall![2]).toBe(three.id);
+  emit({ type: "text", text: "After." });
+  expect((await queue()).messages).toEqual([two]);
+  expect(db.history(db.currentChat(bot.id)!.id)[0].parts).toEqual([
+    { type: "text", text: "Before." },
+    { type: "message", text: "three" },
+  ]);
+
+  // The reply ends before the agent reads "five" and "four", so they go next, ahead of "two".
+  await send("four");
+  await send("five");
+  const [, four, five] = db.queued(bot.id);
+  await sendNow(five.id);
+  await sendNow(four.id);
+  for (const prompts of [["one", "five"], ["one", "five", "four"]]) {
+    hold();
+    finish();
+    await vi.waitFor(() => expect(history().map((t) => t.prompt)).toEqual(prompts));
+    expect((await queue()).messages.at(-1)).toEqual(two);
+  }
+  expect(history()[0].parts.at(-1)).toEqual({ type: "text", text: "After." });
+
+  // Stop and failures keep an unread message too.
+  request.onSteerable!(steer);
+  await sendNow(two.id);
+  await post(`/${bot.id}/stop`);
+  await vi.waitFor(() => expect(history().at(-1)!.status).toBe("stopped"));
+  expect(await queue()).toEqual({ messages: [two], paused: true, canSteer: false });
+  hold();
+  await send("six");
+  request.onSteerable!(steer);
+  await sendNow(two.id);
+  finish(new Error("Offline"));
+  await vi.waitFor(() => expect(history().at(-1)!.status).toBe("error"));
+  expect(await queue()).toEqual({ messages: [two], paused: true, canSteer: false });
+});
+
+it("pauses the queue on Stop, failures and restarts until the user continues it", async () => {
+  const filename = join(tempDirectory(), "chat.sqlite");
+  const first = start(filename);
+  const bot = await first.create();
+  const setup = (s: ReturnType<typeof start>) => ({
+    send: (prompt: string) => s.post(`/${bot.id}/messages`, { prompt }),
+    prompts: () => s.db.history(s.db.currentChat(bot.id)!.id).map((t) => `${t.prompt}: ${t.status}`),
+    queue: async () =>
+      ((await (await s.app.request("/api/snapshot?bot=" + bot.id)).json()) as Snapshot).queue,
+  });
+  const a = setup(first);
+  for (const prompt of ["one", "two", "three"]) await a.send(prompt);
+  await first.post(`/${bot.id}/stop`);
+  await vi.waitFor(() => expect(a.prompts()).toEqual(["one: stopped"]));
+  expect(await a.queue()).toMatchObject({ messages: [{ prompt: "two" }, { prompt: "three" }], paused: true });
+
+  // A scheduled run or another bot's message must not send what the user paused.
+  first.db.setSchedule(bot.id, { message: "check", everyHours: 5, nextRun: 1 });
+  first.runDue();
+  await vi.waitFor(() => expect(a.prompts()).toEqual(["one: stopped", "check: done"]), 3000);
+  expect((await a.queue()).paused).toBe(true);
+  first.close();
+
+  const second = start(filename);
+  const b = setup(second);
+  expect(await b.queue()).toMatchObject({ messages: [{ prompt: "two" }, { prompt: "three" }], paused: true });
+  expect(second.run).not.toHaveBeenCalled();
+  // Send now picks any message. A failure pauses the rest again.
+  second.run.mockRejectedValueOnce(new Error("Usage limit"));
+  const [, three] = second.db.queued(bot.id);
+  expect((await second.post(`/${bot.id}/queue/resume`, { messageId: three.id })).status).toBe(204);
+  await vi.waitFor(() => expect(b.prompts().at(-1)).toBe("three: error"));
+  expect(await b.queue()).toMatchObject({ messages: [{ prompt: "two" }], paused: true });
+
+  // A message sent while a stopped agent is still winding down continues the queue.
+  let exit = () => {};
+  second.run.mockImplementationOnce(() => new Promise((resolve) => (exit = resolve)));
+  await second.post(`/${bot.id}/queue/resume`);
+  await b.send("four");
+  await second.post(`/${bot.id}/stop`);
+  expect((await b.queue()).paused).toBe(true);
+  await b.send("five");
+  expect((await b.queue()).paused).toBe(false);
+  exit();
+  await vi.waitFor(
+    () => expect(b.prompts().slice(-3)).toEqual(["two: stopped", "four: done", "five: done"]),
+    5000,
+  );
+  expect((await second.post(`/${bot.id}/queue/resume`)).status).toBe(404);
+
+  // A reply that fails before it reaches the agent pauses the queue too.
+  second.run.mockImplementationOnce(() => new Promise((resolve) => (exit = resolve)));
+  for (const prompt of ["a", "b", "c"]) await b.send(prompt);
+  await second.post(`/${bot.id}/stop`);
+  exit();
+  await vi.waitFor(() => expect(b.prompts().at(-1)).toBe("a: stopped"));
+  const notes = join(second.notesDir, bot.id + ".md");
+  rmSync(notes, { recursive: true, force: true });
+  mkdirSync(notes, { recursive: true });
+  await second.post(`/${bot.id}/queue/resume`);
+  await vi.waitFor(() => expect(b.prompts().at(-1)).toBe("b: error"));
+  expect(await b.queue()).toMatchObject({ messages: [{ prompt: "c" }], paused: true });
+  await b.send("d");
+  await vi.waitFor(() => expect(b.prompts().at(-1)).toBe("d: error"));
+  expect(await b.queue()).toMatchObject({ messages: [{ prompt: "c" }], paused: true });
+  rmSync(notes, { recursive: true });
+  await second.post(`/${bot.id}/queue/resume`);
+  await vi.waitFor(() => expect(b.prompts().at(-1)).toBe("c: done"), 3000);
+
+  // Deleting a bot deletes what it still had queued.
+  await b.send("six");
+  await b.send("seven");
+  await second.post(`/${bot.id}/stop`);
+  await vi.waitFor(async () => expect((await second.post(`/${bot.id}/remove`)).status).toBe(200));
+  expect(second.db.queued(bot.id)).toEqual([]);
+}, 15_000);

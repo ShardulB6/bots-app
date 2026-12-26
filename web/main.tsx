@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   groupMembers,
@@ -6,6 +6,7 @@ import {
   type ChatBot,
   type Schedule,
   type ArchiveEntry,
+  type Queue,
   type Turn,
   type Workspace,
 } from "../shared/chat.ts";
@@ -17,6 +18,7 @@ import { Icon } from "./Icon.tsx";
 import { BotSettings } from "./bots/BotSettings.tsx";
 import { AvatarEditor } from "./bots/AvatarPicker.tsx";
 import { ChatTabs } from "./ChatTabs.tsx";
+import { QueuedMessages } from "./QueuedMessages.tsx";
 import { Reply } from "./Reply.tsx";
 import { openTab, closeTab, restoreTabs, type Tabs } from "./tabs.ts";
 import { Market } from "./market/Market.tsx";
@@ -64,12 +66,24 @@ function Notice({ notice }: { notice: keyof typeof NOTICES }) {
   );
 }
 
-function Messages({ bot, turns, archived = false }: { bot: Bot; turns: Turn[]; archived?: boolean }) {
+function Messages({
+  bot,
+  turns,
+  archived = false,
+  queued = 0,
+  children,
+}: {
+  bot: Bot;
+  turns: Turn[];
+  archived?: boolean;
+  queued?: number;
+  children?: ReactNode;
+}) {
   const list = useRef<HTMLDivElement>(null);
   const follow = useRef(!archived);
   useEffect(() => {
     if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
-  }, [turns]);
+  }, [turns, queued]);
   return (
     <div
       className="min-h-0 flex-1 overflow-y-auto"
@@ -94,6 +108,13 @@ function Messages({ bot, turns, archived = false }: { bot: Bot; turns: Turn[]; a
               {turn.parts.map((part, i) =>
                 part.type === "text" ? (
                   <Reply key={i} text={part.text} />
+                ) : part.type === "message" ? (
+                  <div
+                    key={i}
+                    className="my-6 ml-auto w-fit max-w-[86%] rounded-2xl bg-stone-100 px-4 py-2.5 whitespace-pre-wrap"
+                  >
+                    {part.text}
+                  </div>
                 ) : part.type === "notice" ? (
                   <Notice key={i} notice={part.notice} />
                 ) : (
@@ -108,6 +129,7 @@ function Messages({ bot, turns, archived = false }: { bot: Bot; turns: Turn[]; a
             </div>
           </article>
         ))}
+        {children}
       </div>
     </div>
   );
@@ -378,6 +400,7 @@ function Chat({
   members,
   providers,
   turns,
+  queue,
   online,
   drafts,
   edit,
@@ -386,6 +409,7 @@ function Chat({
   members: ChatBot[];
   providers: Workspace["providers"];
   turns: Turn[];
+  queue: Queue;
   online?: boolean;
   drafts: Map<string, string>;
   edit: (editor: Editor) => void;
@@ -397,6 +421,17 @@ function Chat({
     else drafts.delete(bot.id);
     setDraft(value);
   }
+  const input = useRef<HTMLTextAreaElement>(null);
+  // Editing a queued message borrows the composer and leaves the draft alone.
+  const [editing, setEditing] = useState<{ id: number; original: string; text: string }>();
+  useEffect(() => {
+    if (!editing || !online || queue.messages.some((m) => m.id === editing.id)) return;
+    // It was sent or removed meanwhile. Keep changed text instead of losing it.
+    if (editing.text !== editing.original)
+      writeDraft([draft, editing.text].filter((text) => text.trim()).join("\n\n"));
+    setEditing(undefined);
+  }, [queue, online]);
+  const text = editing?.text ?? draft;
   const [busy, setBusy] = useState(false);
   const working = turns.at(-1)?.status === "running";
   const speaker = members[0] ?? bot;
@@ -404,19 +439,30 @@ function Chat({
     .map((member, index) => (index === 0 ? `${member.name} (lead)` : member.name))
     .join(", ");
   const path = "bots/" + bot.id;
-  async function action(route: "messages" | "stop" | "new" | "schedule/cancel") {
+  async function action(route: string, body = {}) {
     if (busy) return;
     setBusy(true);
     setError("");
     try {
-      await api(path + "/" + route, route === "messages" ? { prompt: draft } : {});
-      if (route === "messages" && drafts.get(bot.id) === draft) writeDraft("");
+      await api(path + "/" + route, body);
+      return true;
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
     }
   }
+  async function submit() {
+    if (!text.trim() || !online || busy) return;
+    if (editing) {
+      if (await action(`queue/${editing.id}/edit`, { prompt: text })) setEditing(undefined);
+    } else if ((await action("messages", { prompt: draft })) && drafts.get(bot.id) === draft) {
+      writeDraft("");
+    }
+  }
+  // Resume takes the place of Stop, so a repeated Stop click must not resume.
+  const stoppedAt = useRef(0);
+  const canResume = queue.paused && queue.messages.length > 0 && !working && !text.trim() && !editing;
 
   return (
     <main className="@container flex min-h-0 min-w-0 flex-1 flex-col">
@@ -488,8 +534,23 @@ function Chat({
       </header>
       <div className="flex min-h-0 flex-1 flex-col-reverse @3xl:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          {turns.length ? (
-            <Messages bot={speaker} turns={turns} />
+          {turns.length || queue.messages.length ? (
+            <Messages bot={speaker} turns={turns} queued={queue.messages.length}>
+              <QueuedMessages
+                queue={queue}
+                editing={editing?.id}
+                busy={busy || !online}
+                canSend={working ? !!queue.canSteer : queue.paused}
+                working={working}
+                send={({ id }) => action("queue/resume", { messageId: id })}
+                edit={({ id, prompt }) => {
+                  setEditing({ id, original: prompt, text: prompt });
+                  input.current?.focus();
+                }}
+                cancelEdit={() => setEditing(undefined)}
+                remove={({ id }) => action(`queue/${id}/remove`)}
+              />
+            </Messages>
           ) : (
             <div className="m-auto min-h-0 max-w-lg overflow-auto p-6 text-center wrap-anywhere">
               {online && (
@@ -510,18 +571,22 @@ function Chat({
               className="rounded-3xl border border-stone-300 p-3 shadow-sm focus-within:border-stone-500"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (draft.trim() && online && !working) void action("messages");
+                void submit();
               }}
             >
               <textarea
+                ref={input}
                 className="max-h-52 w-full resize-none px-2 pt-1 outline-none [field-sizing:content]"
-                aria-label="Message"
+                aria-label={editing ? "Edit queued message" : "Message"}
                 rows={2}
-                placeholder={`Message ${bot.name}…`}
+                placeholder={working ? `Queue a message for ${bot.name}…` : `Message ${bot.name}…`}
                 autoFocus
-                value={draft}
-                onChange={(e) => writeDraft(e.target.value)}
+                value={text}
+                onChange={(e) =>
+                  editing ? setEditing({ ...editing, text: e.target.value }) : writeDraft(e.target.value)
+                }
                 onKeyDown={(e) => {
+                  if (e.key === "Escape" && editing) setEditing(undefined);
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     e.currentTarget.form?.requestSubmit();
@@ -543,21 +608,56 @@ function Chat({
                   </span>
                   <Icon name="chevron" />
                 </button>
-                {working ? (
-                  <button
-                    type="button"
-                    className="round"
-                    aria-label="Stop"
-                    disabled={busy}
-                    onClick={() => action("stop")}
-                  >
-                    <span className="size-3 rounded-xs bg-white" />
-                  </button>
-                ) : (
-                  <button className="round" aria-label="Send" disabled={busy || !draft.trim() || !online}>
-                    <Icon name="send" />
-                  </button>
-                )}
+                <div className="flex shrink-0 items-center gap-2">
+                  {working && (
+                    <button
+                      type="button"
+                      className="round"
+                      aria-label="Stop"
+                      disabled={busy}
+                      onClick={() => {
+                        stoppedAt.current = Date.now();
+                        void action("stop");
+                      }}
+                    >
+                      <span className="size-3 rounded-xs bg-white" />
+                    </button>
+                  )}
+                  {canResume ? (
+                    <button
+                      key="resume"
+                      type="button"
+                      className="button py-2!"
+                      title="Send the queued messages"
+                      disabled={busy || !online}
+                      onClick={() => {
+                        if (Date.now() - stoppedAt.current > 700) void action("queue/resume");
+                      }}
+                    >
+                      Resume
+                    </button>
+                  ) : editing ? (
+                    <button
+                      key="save"
+                      className="button py-2!"
+                      disabled={busy || !text.trim() || !online}
+                    >
+                      Save
+                    </button>
+                  ) : (
+                    (!working || !!text.trim()) && (
+                      <button
+                        key="send"
+                        className="round"
+                        aria-label={working ? "Queue message" : "Send"}
+                        title={working ? "Send after this reply" : undefined}
+                        disabled={busy || !text.trim() || !online}
+                      >
+                        <Icon name="send" />
+                      </button>
+                    )
+                  )}
+                </div>
               </div>
             </form>
           </div>
@@ -576,7 +676,7 @@ function App() {
   const [tabs, setTabs] = useState<Tabs>({ ids: [], active: null });
   const [market, setMarket] = useState(false);
   const [archive, setArchive] = useState(false);
-  const { running, history, online, approvals, workspaceRevision } = useLive(tabs.active ?? undefined);
+  const { running, history, queue, online, approvals, workspaceRevision } = useLive(tabs.active ?? undefined);
   const [drafts] = useState(() => new Map<string, string>());
   const [menu, setMenu] = useState(false);
   const [editor, setEditor] = useState<Editor>();
@@ -797,6 +897,7 @@ function App() {
             <Chat
               key={current.id}
               turns={history}
+              queue={queue}
               online={online}
               providers={data.providers}
               bot={current}
