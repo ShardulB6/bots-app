@@ -3,6 +3,9 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child
 import { createInterface } from "node:readline";
 import type { Part, ProviderInfo, ProviderStatus } from "../../shared/chat.ts";
 
+/** Hands a message to a turn that is already running. */
+export type Steer = (message: { id: string; text: string }) => void;
+
 export interface TurnRequest {
   cwd: string;
   model?: string;
@@ -18,9 +21,12 @@ export interface TurnRequest {
   /** Recent messages, for agents that cannot reopen `sessionId`. */
   recap?: () => string;
   approve?: (title: string, input: unknown) => Promise<boolean>;
+  /** Called once the running turn can take messages. Agents that can't do that never call it. */
+  onSteerable?: (steer: Steer) => void;
 }
 
-export type ProviderEvent = Part | { type: "session"; id: string };
+/** `steered` means the agent has read that message. One it never reads is sent as the next turn. */
+export type ProviderEvent = Part | { type: "session"; id: string } | { type: "steered"; id: string };
 
 export interface Provider extends ProviderInfo {
   check(): Promise<ProviderStatus>;

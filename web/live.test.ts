@@ -80,6 +80,7 @@ it("merges events queued during a snapshot without duplicating messages or mixin
     approvals: [],
     running: ["a"],
     history: [{ id: 1, prompt: "test", status: "running", parts: [{ type: "text", text: "first" }] }],
+    queue: { messages: [], paused: false },
   };
   const delta = (version: number, botId: string, text: string): LiveUpdate => ({
     version,
@@ -91,12 +92,15 @@ it("merges events queued during a snapshot without duplicating messages or mixin
     delta(5, "b", "other"),
     delta(6, "a", " second"),
     { version: 7, activity: { running: [], approvals: [] } },
+    { version: 8, botId: "b", event: { queue: { messages: [], paused: true } } },
+    { version: 9, botId: "a", event: { queue: { messages: [{ id: 1, prompt: "next" }], paused: false } } },
   ];
   const merged = queue.reduce((s, e) => merge(s, e, "a"), snapshot);
   expect(merged).toMatchObject({
-    version: 7,
+    version: 9,
     running: [],
     history: [{ parts: [{ text: "first second" }] }],
+    queue: { messages: [{ prompt: "next" }], paused: false },
   });
   expect(snapshot.history[0].parts).toEqual([{ type: "text", text: "first" }]);
 });

@@ -47,6 +47,8 @@ export function codexStream(
   const seen = new Set<string>();
   const messages = new Map<string, string>();
   const edits = new Map<string, unknown>();
+  const promptId = crypto.randomUUID();
+  const unread = new Set<string>();
 
   function text(id: string, part: string) {
     if (!part) return;
@@ -129,6 +131,8 @@ export function codexStream(
     line(line: string, respond: (data: object) => void = () => {}) {
       if (!line.trim()) return;
       const { id, method, params, result, error: failed } = JSON.parse(line);
+      // Too late for this turn. The message is sent as the next one instead.
+      if (id === "steer") return;
       if (failed) throw new Error(failed.message || "Codex failed.");
       if (method && id !== undefined) {
         const asked = question(method, params);
@@ -164,7 +168,8 @@ export function codexStream(
         thread = result.thread.id;
         emit({ type: "session", id: thread });
         const input = [{ type: "text", text: turn.prompt, text_elements: [] }];
-        respond({ id: "turn", method: "turn/start", params: { threadId: thread, input } });
+        const params = { threadId: thread, clientUserMessageId: promptId, input };
+        respond({ id: "turn", method: "turn/start", params });
       }
       const item = params?.item;
       if (item?.type === "fileChange") edits.set(item.id, item.changes);
@@ -177,6 +182,27 @@ export function codexStream(
         else if (item.type === "contextCompaction") {
           if (method === "item/completed") emit({ type: "notice", notice: "summarized" });
           lastMessage = undefined;
+        } else if (item.type === "userMessage") {
+          // Older versions take messages but leave out their IDs, so one that was read would look
+          // unread and be sent twice. Wait for the prompt to come back with its ID.
+          if (item.clientId === promptId && method === "item/started")
+            turn.onSteerable?.((message) => {
+              if (complete) return;
+              unread.add(message.id);
+              respond({
+                id: "steer",
+                method: "turn/steer",
+                params: {
+                  threadId: thread,
+                  expectedTurnId: params.turnId,
+                  clientUserMessageId: message.id,
+                  input: [{ type: "text", text: message.text, text_elements: [] }],
+                },
+              });
+            });
+          if (!unread.delete(item.clientId)) return;
+          lastMessage = undefined;
+          emit({ type: "steered", id: item.clientId });
         } else tool(item);
       } else if (method === "error") {
         // A recoverable connection error can precede a successful turn.

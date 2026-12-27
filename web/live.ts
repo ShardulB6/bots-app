@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef } from "react";
-import { applyUpdate, type LiveUpdate, type Snapshot } from "../shared/chat.ts";
+import { applyUpdate, type LiveUpdate, type Queue, type Snapshot } from "../shared/chat.ts";
 import { api, ApiError } from "./api.ts";
 
 // One window owns the EventSource. The browser hands the lock to another
@@ -60,8 +60,10 @@ export function merge(s: Snapshot, event: LiveUpdate, botId?: string) {
   if ("workspaceChanged" in event || event.version <= s.version) return s;
   if ("activity" in event) return { ...s, ...event.activity, version: event.version };
   if (event.botId !== botId) return s;
+  if ("queue" in event.event) return { ...s, version: event.version, queue: event.event.queue };
   return { ...s, version: event.version, history: applyUpdate(s.history, event.event) };
 }
+const NO_QUEUE: Queue = { messages: [], paused: false };
 export function useLive(botId?: string) {
   const [workspaceRevision, refresh] = useState(0);
   const [state, setState] = useState<Snapshot & { botId?: string; online: boolean }>({
@@ -69,6 +71,7 @@ export function useLive(botId?: string) {
     running: [],
     approvals: [],
     history: [],
+    queue: NO_QUEUE,
     online: false,
   });
   // Keep the connection (and lock) when switching chats. Only the snapshot changes.
@@ -127,6 +130,7 @@ export function useLive(botId?: string) {
     ...state,
     workspaceRevision,
     history: state.botId === botId ? state.history : [],
+    queue: state.botId === botId ? state.queue : NO_QUEUE,
     online: state.botId === botId ? state.online : undefined,
   };
 }

@@ -2,7 +2,7 @@ import type { MarketServer } from "../shared/market.ts";
 import Database from "better-sqlite3";
 import type { BotFolder } from "../shared/bots.ts";
 import { appendPart, type Part, type ArchiveEntry } from "../shared/chat.ts";
-import type { botRemoval, ChatBot, Project, Schedule, Turn } from "../shared/chat.ts";
+import type { botRemoval, ChatBot, Project, QueuedMessage, Schedule, Turn } from "../shared/chat.ts";
 
 export function openDb(filename: string) {
   const db = new Database(filename);
@@ -47,8 +47,13 @@ export function openDb(filename: string) {
       botId TEXT PRIMARY KEY REFERENCES bots(id), message TEXT NOT NULL,
       everyHours INTEGER, dailyAt TEXT, nextRun INTEGER, lastRun INTEGER
     );
+    -- AUTOINCREMENT, so a late edit or removal can never reach a newer message.
+    CREATE TABLE IF NOT EXISTS queuedMessages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, botId TEXT NOT NULL REFERENCES bots(id), prompt TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS chatsByBot ON chats(botId);
     CREATE INDEX IF NOT EXISTS turnsByChat ON turns(chatId);
+    CREATE INDEX IF NOT EXISTS queuedMessagesByBot ON queuedMessages(botId);
     CREATE INDEX IF NOT EXISTS turnChunksByTurn ON turnChunks(turnId);
     UPDATE turns SET status = 'stopped' WHERE status = 'running';
   `);
@@ -321,6 +326,7 @@ export function openDb(filename: string) {
       for (const id of removed) {
         deleteChats("botId", id);
         db.prepare("DELETE FROM schedules WHERE botId = ?").run(id);
+        db.prepare("DELETE FROM queuedMessages WHERE botId = ?").run(id);
         db.prepare("DELETE FROM bots WHERE id = ?").run(id);
       }
     }),
@@ -389,9 +395,11 @@ export function openDb(filename: string) {
     setSession(chatId: number, sessionId: string | null) {
       db.prepare("UPDATE chats SET sessionId = ? WHERE id = ?").run(sessionId, chatId);
     },
-    append(id: number, parts: Part[]) {
+    /** A queued message sent into the reply leaves the queue as its part is saved, as in `start`. */
+    append: db.transaction((id: number, parts: Part[], queuedId?: number) => {
+      if (queuedId !== undefined) db.prepare("DELETE FROM queuedMessages WHERE id = ?").run(queuedId);
       db.prepare("INSERT INTO turnChunks (turnId,parts) VALUES (?,?)").run(id, JSON.stringify(parts));
-    },
+    }),
     history(chatId: number, currentSessionOnly = false): Turn[] {
       const after = currentSessionOnly
         ? db
@@ -409,12 +417,34 @@ export function openDb(filename: string) {
         botId,
       );
     },
-    start(chatId: number, prompt: string, sender?: string): Turn {
+    queued(botId: string) {
+      return db
+        .prepare<[string], QueuedMessage>(
+          "SELECT id, prompt FROM queuedMessages WHERE botId = ? ORDER BY id",
+        )
+        .all(botId);
+    },
+    enqueue(botId: string, prompt: string) {
+      db.prepare("INSERT INTO queuedMessages (botId, prompt) VALUES (?, ?)").run(botId, prompt);
+    },
+    /** False once the message has been sent or removed. */
+    editQueued(botId: string, id: number, prompt: string) {
+      return !!db
+        .prepare("UPDATE queuedMessages SET prompt = ? WHERE id = ? AND botId = ?")
+        .run(prompt, id, botId).changes;
+    },
+    removeQueued(botId: string, id: number) {
+      return !!db.prepare("DELETE FROM queuedMessages WHERE id = ? AND botId = ?").run(id, botId)
+        .changes;
+    },
+    /** A queued message leaves the queue as its turn is saved, so a crash cannot lose or repeat it. */
+    start: db.transaction((chatId: number, prompt: string, sender?: string, queuedId?: number): Turn => {
+      if (queuedId !== undefined) db.prepare("DELETE FROM queuedMessages WHERE id = ?").run(queuedId);
       const { lastInsertRowid } = db
         .prepare("INSERT INTO turns (chatId, prompt, sender) VALUES (?, ?, ?)")
         .run(chatId, prompt, sender ?? null);
       return { id: Number(lastInsertRowid), prompt, sender, parts: [], status: "running" };
-    },
+    }),
     save: db.transaction((turn: Turn) => {
       db.prepare("DELETE FROM turnChunks WHERE turnId=?").run(turn.id);
       db.prepare("UPDATE turns SET parts = ?, status = ?, error = ? WHERE id = ?").run(

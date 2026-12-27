@@ -36,3 +36,10 @@ it("bounds search results and shows the matching part of a long message", () => 
   expect(JSON.stringify(result).length).toBeLessThan(9000);
   expect(searchHistory(many, "hidden")).toEqual({ turns: [], olderMatches: 0 });
 });
+
+it("includes what the user sent during a reply", () => {
+  const sent = turn(1, "start");
+  sent.parts.push({ type: "message", text: "use port 4321" });
+  expect(recap([sent])).toContain("[User, during this reply: use port 4321]");
+  expect(searchHistory([sent], "4321").turns).toHaveLength(1);
+});

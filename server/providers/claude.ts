@@ -9,7 +9,13 @@ import {
 
 // Partial text is repeated in assistant records. Use those records for tools
 // and for replies where Claude didn't send any deltas.
-export function claudeStream(emit: (event: ProviderEvent) => void, approve?: TurnRequest["approve"]) {
+export function claudeStream(
+  emit: (event: ProviderEvent) => void,
+  { approve, onSteerable, promptId }: Partial<TurnRequest> & { promptId?: string } = {},
+) {
+  // Messages Claude has been given but hasn't read. It holds them until the current step ends.
+  const unread = new Set<string>();
+  let answered = false;
   let streamed = "";
   let hasText = false;
   let complete = false;
@@ -50,6 +56,25 @@ export function claudeStream(emit: (event: ProviderEvent) => void, approve?: Tur
         );
         return;
       }
+      if (record.type === "command_lifecycle") {
+        const { command_uuid: id, state } = record;
+        // Older versions don't report on messages, so there would be no way to know one was read.
+        if (id === promptId && state === "started" && respond) {
+          onSteerable?.((message) => {
+            if (complete) return;
+            unread.add(message.id);
+            respond(userMessage(message.text, message.id, { priority: "next" }));
+          });
+        } else if (unread.has(id) && state !== "queued") {
+          unread.delete(id);
+          if (state === "started") {
+            answered = hasText = false;
+            streamed = "";
+            emit({ type: "steered", id });
+          } else if (answered && !unread.size) complete = true;
+        }
+        return;
+      }
       if (record.parent_tool_use_id) return;
       if (record.type === "system" && record.subtype === "init" && record.session_id) {
         emit({ type: "session", id: record.session_id });
@@ -78,7 +103,9 @@ export function claudeStream(emit: (event: ProviderEvent) => void, approve?: Tur
           throw new Error(record.result || record.errors?.join("\n") || "Claude Code failed.");
         }
         if (!hasText && record.result) emit({ type: "text", text: record.result });
-        complete = true;
+        // Claude answers an unread message in another turn of the same process.
+        if (unread.size) answered = true;
+        else complete = true;
       }
     },
     finish() {
@@ -86,6 +113,15 @@ export function claudeStream(emit: (event: ProviderEvent) => void, approve?: Tur
     },
   };
 }
+
+const userMessage = (text: string, uuid: string, extra = {}) => ({
+  type: "user",
+  uuid,
+  session_id: "",
+  parent_tool_use_id: null,
+  message: { role: "user", content: text },
+  ...extra,
+});
 
 export const claude: Provider = {
   id: "claude",
@@ -134,7 +170,8 @@ export const claude: Provider = {
         .filter((id: string) => id !== "default") ?? [];
     return { state: "ready", detail: "Signed in", models };
   },
-  async run({ prompt, systemPrompt, mcpUrl, mcpServers, cwd, sessionId, model, approve, scheduled }, emit, signal) {
+  async run(turn, emit, signal) {
+    const { prompt, systemPrompt, mcpUrl, mcpServers, cwd, sessionId, model, scheduled } = turn;
     const args = [
       "-p",
       "--verbose",
@@ -169,15 +206,12 @@ export const claude: Provider = {
     if (model) args.push("--model", model);
     if (sessionId) args.push("--resume", sessionId);
 
+    const promptId = crypto.randomUUID();
     const input =
-      JSON.stringify({
-        type: "user",
-        session_id: sessionId ?? "",
-        parent_tool_use_id: null,
-        message: { role: "user", content: prompt },
-      }) + "\n";
+      JSON.stringify(userMessage(prompt, promptId, { session_id: sessionId ?? "" })) + "\n";
     try {
-      await runJsonLines("claude", args, cwd, input, signal, claudeStream(emit, approve));
+      const stream = claudeStream(emit, { ...turn, promptId });
+      await runJsonLines("claude", args, cwd, input, signal, stream);
     } catch (error) {
       if (
         sessionId &&
